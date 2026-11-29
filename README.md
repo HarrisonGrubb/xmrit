@@ -37,3 +37,10 @@ It comes in two versions with identical content:
 | `notebooks/xmr_business_metrics_colab_executed.ipynb` | read it with every chart and result already rendered | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/HarrisonGrubb/xmrit/blob/main/notebooks/xmr_business_metrics_colab_executed.ipynb) |
 
 Both produce the same results because all data comes from a fixed random seed. You can also open either one in Colab with `File → Open notebook → GitHub` and the file path.
+
+## Streamlit app: paid search XmR (Streamlit in Snowflake)
+
+`streamlit_app/` applies the notebook's methods to the Google paid search campaign tables: weekly XmR charts for inputs
+(spend, budget, demand, impression share, auction position, CPC) and outputs (conversions, relevant calls, store visits,
+unit economics), a state grid, plain-English narration, and hover context on output charts showing which inputs fired a
+rule that week. See `streamlit_app/README.md` to run or deploy it and `streamlit_app/DECISIONS.md` for the trade-offs.
