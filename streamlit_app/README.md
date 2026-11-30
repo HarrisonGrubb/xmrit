@@ -1,9 +1,11 @@
 # Paid search XmR (Streamlit in Snowflake)
 
 One file, `paid_search_xmr.py`, that applies XmR process-behaviour charts to Google paid search at the weekly grain. It
-splits metrics into **inputs** (spend, budget, demand, impression share, lost impression share, top-of-page rate, clicks,
-CTR, CPC) and **outputs** (Google conversions, conversion rate, cost per conversion), tells you in plain words what moved
-in the review window, and shows on every output chart which inputs moved in the same week.
+splits metrics into **inputs** (the levers you set: spend, budget capacity, pacing, allocation across Alpha / Beta-Broad /
+Beta-Exact) and **outputs** (demand, impressions, impression share and where it was lost, clicks, CTR, CPC, Google
+conversions, conversion rate, cost per conversion), tells you in plain words what moved in the review window, shows on
+every output chart which levers moved in the same week, and opens with a **Priorities** tab that matches each entity's
+pattern of signals to a short playbook and ranks it by conversions at stake.
 
 Source: `RAW_FUNNEL.GOOGLE_PAID_SEARCH.TABLE_GOOGLE_PAID_SEARCH_CAMPAIGN_HISTORY` (backfill, used strictly before the
 feed's first date) unioned with `…_CAMPAIGN_FEED` (daily full refresh, restatements included). Search campaigns only.

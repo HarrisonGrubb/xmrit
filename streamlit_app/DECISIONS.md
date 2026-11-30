@@ -21,6 +21,22 @@ Status as of 2026-11-30, after the first review. ✅ = decided by the owner; ⚠
   Rule 1 change on the entity's spend; the narration describes a recovered pause as "outside the expected range for k
   weeks … since <date> back inside".
 
+- ✅ **Inputs are the levers only** (2026-11-30 review): spend, budget capacity, pacing (spend ÷ budget) and the allocation
+  of spend across Alpha / Beta-Broad / Beta-Exact. Everything else, including demand, is an output. The hover context on
+  output charts lists levers that moved plus demand as external context.
+- ✅ **Filters instead of switching.** Level still chooses the grain, but Locations and Campaigns filters apply to every
+  tab, so a hospital's campaigns can be examined without losing the rest of the app. Review window up to 26 weeks, baseline
+  up to 78.
+- ✅ **A Priorities tab** ranks entities with signals by conversions versus expected over the review window and matches the
+  pattern of chart states to a playbook, in causal order: paused, spend cut (binding or not), budget-capped, demand fell,
+  demand up but share down, auction harder, conversion rate down, efficiency down, scale-up working / not working,
+  efficiency up, allocation changed. Actions are outcome-aware (a spend cut with conversions held reads as an efficiency
+  gain; with conversions down it reads as "restore"). The headline is a hypothesis for the drill-down, not a verdict.
+- ✅ **Network-wide versus local.** A metric that moved the same way at half or more of the entities is called out once at
+  the top of Priorities ("Top-of-page rate ▲, 19 of 20") and each entity is diagnosed on its *local* moves first. On the
+  real data for mid-October 2026, nineteen of twenty locations moved together (top-of-page rate, CPC, lost IS to budget,
+  allocation toward Alpha); without this split every location repeated the same network story.
+
 ## Still to confirm
 - ⚠️ **Source precedence.** FEED (full daily refresh from 2026-06-01) wins; HISTORY (backfill from 2024-11-16) is used
   strictly before the feed's first date because its last week is a stale snapshot. Fine as long as the feed window stays
