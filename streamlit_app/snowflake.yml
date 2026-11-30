@@ -1,4 +1,5 @@
-# Snowflake CLI project definition: `snow streamlit deploy --replace` from this directory.
+# Optional: Snowflake CLI project definition (`snow streamlit deploy --replace` from this directory).
+# The pilot path is simpler: paste paid_search_xmr.py into a Snowsight Streamlit app and add the plotly package.
 # Fill in the database/schema/warehouse for your account before deploying.
 definition_version: 2
 entities:
@@ -8,8 +9,7 @@ entities:
       name: PAID_SEARCH_XMR
     title: "Paid search XmR"
     query_warehouse: COMPUTE_WH
-    main_file: app.py
+    main_file: paid_search_xmr.py
     artifacts:
-      - app.py
+      - paid_search_xmr.py
       - environment.yml
-      - xmr_app/
