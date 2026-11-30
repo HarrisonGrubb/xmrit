@@ -3,8 +3,10 @@
 Status as of 2026-11-30, after the first review. ✅ = decided by the owner; ⚠️ = still needs confirming.
 
 ## Decided
-- ✅ **Single file.** Everything lives in `paid_search_xmr.py` so it can be pasted into a Snowsight Streamlit app for the
-  pilot. The file is organised in eight numbered sections; the math is unit-tested through `tests/`.
+- ✅ **Single file, no extra packages.** Everything lives in `paid_search_xmr.py` so it can be pasted into a Snowsight
+  Streamlit app for the pilot. Charts moved from Plotly to Altair (a Streamlit dependency, so always present in Snowflake)
+  after the first paste failed on a missing `plotly` module. The file is organised in eight numbered sections; the math is
+  unit-tested through `tests/`.
 - ✅ **Flat limits by default.** On the real enterprise series the log-linear trend extrapolated past a growth plateau and
   called 10 of 14 metrics "shifts"; flat limits report growth as a shift up, which is true, and the same-store entity does
   the attribution. Trend adjustment is a sidebar toggle for enterprise and program scopes.

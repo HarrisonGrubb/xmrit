@@ -11,14 +11,14 @@ feed's first date) unioned with `…_CAMPAIGN_FEED` (daily full refresh, restate
 ## Deploy to Snowflake (pilot path: copy and paste)
 1. Snowsight → Projects → Streamlit → **+ Streamlit App**. Pick a database/schema the app can live in and a warehouse.
 2. Replace the editor contents with all of `paid_search_xmr.py`.
-3. Packages (top of the editor) → add **plotly**. `pandas` and `numpy` are already there.
-4. Run. The app's role needs `SELECT` on both source tables.
+3. Run. No packages to add: charts use Altair, which ships with Streamlit. The app's role needs `SELECT` on both
+   source tables.
 
 The optional `snowflake.yml` does the same with the Snowflake CLI (`snow streamlit deploy --replace`).
 
 ## Run locally
 ```
-pip install streamlit plotly pandas numpy snowflake-snowpark-python
+pip install streamlit pandas numpy snowflake-snowpark-python
 cp .streamlit/secrets.toml.example .streamlit/secrets.toml   # and fill in
 streamlit run paid_search_xmr.py
 XMR_DEMO=1 streamlit run paid_search_xmr.py   # synthetic data, no Snowflake needed
@@ -34,7 +34,7 @@ python -m pytest tests -q
 | 4. campaign → location | the name parser; replaced by the mapping table when `LOCATION_MAP_TABLE` is set |
 | 5. data | the SQL, demo data, complete-week logic, scope aggregation |
 | 6. analysis | review windows, running every chart, hover context, paused-campaign context |
-| 7. charts | Plotly renderings |
+| 7. charts | Altair renderings (no extra packages) |
 | 8. UI | sidebar, tabs |
 
 ## The mapping table (next step)

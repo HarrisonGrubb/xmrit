@@ -1,8 +1,8 @@
 """Paid search XmR: what moved this week, and which inputs moved with it.
 
 Single-file Streamlit app for Streamlit in Snowflake. Paste the whole file into a new Streamlit app in
-Snowsight (Projects > Streamlit > + Streamlit App), set the warehouse, and add ``plotly`` under Packages.
-It also runs locally: ``streamlit run paid_search_xmr.py`` (with a Snowflake connection in secrets.toml) or
+Snowsight (Projects > Streamlit > + Streamlit App) and run; no extra packages are needed (charts use Altair,
+which ships with Streamlit). It also runs locally: ``streamlit run paid_search_xmr.py`` (with a Snowflake connection in secrets.toml) or
 ``XMR_DEMO=1 streamlit run paid_search_xmr.py`` for synthetic data.
 
 Method: XmR (individuals and moving range) process-behaviour charts at the weekly grain, as in
@@ -16,7 +16,7 @@ Layout of this file
     4. campaign -> location     name parser now, governed mapping table later
     5. data                     SQL, demo data, calendar, scope aggregation
     6. analysis                 review windows, run every chart, hover context
-    7. charts                   Plotly renderings
+    7. charts                   Altair renderings (no extra packages)
     8. UI                       main()
 """
 from __future__ import annotations
@@ -27,11 +27,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+import altair as alt
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
-from plotly.subplots import make_subplots
+
+alt.data_transformers.disable_max_rows()
 
 # =====================================================================================================
 # 1. CONFIGURATION
@@ -837,17 +838,18 @@ def input_context(results: Dict[Tuple[str, str], XmRResult], entity_id: str, fra
     return ctx
 
 
-def context_text(ctx: Dict[pd.Timestamp, List[str]], weeks: pd.DatetimeIndex, with_prev: bool = True) -> List[str]:
-    """Hover text per week: this week's input context, plus last week's entries not already listed."""
-    out = []
+def context_text(ctx: Dict[pd.Timestamp, List[str]], weeks: pd.DatetimeIndex) -> Tuple[List[str], List[str]]:
+    """Tooltip text per week: (this week's input context, last week's entries not already listed this week)."""
+    this_out, prev_out = [], []
     for i, w in enumerate(weeks):
         this = ctx.get(w, [])
-        lines = [f"• {s}" for s in this]
-        if with_prev and i > 0:
+        this_out.append(" · ".join(this) if this else "no input signals")
+        prev = []
+        if i > 0:
             seen = {s.split(" ▲")[0].split(" ▼")[0] for s in this}
-            lines += [f"• {s} (prev wk)" for s in ctx.get(weeks[i - 1], []) if s.split(" ▲")[0].split(" ▼")[0] not in seen]
-        out.append("<br>".join(lines) if lines else "no input signals")
-    return out
+            prev = [s for s in ctx.get(weeks[i - 1], []) if s.split(" ▲")[0].split(" ▼")[0] not in seen]
+        prev_out.append(" · ".join(prev) if prev else "")
+    return this_out, prev_out
 
 
 def state_grid(table: pd.DataFrame, metrics: List[Metric]) -> pd.DataFrame:
@@ -867,95 +869,113 @@ def paused_campaigns(mapped: pd.DataFrame, week: pd.Timestamp) -> pd.DataFrame:
 
 
 # =====================================================================================================
-# 7. CHARTS
+# 7. CHARTS (Altair: ships with Streamlit, so nothing to install in Snowflake)
 # =====================================================================================================
-PAL = dict(series="#2a78d6", mr="#eb6834", cl="#0b0b0b", limit="#52514e", baseline="rgba(205,226,251,0.45)",
-           excluded="rgba(137,135,129,0.25)", r1="#d03b3b", r2="#6250d6", r3="#fab219", r4="#ec835a", muted="#898781")
-RULE_STYLE = {"r1": ("x", PAL["r1"], "Rule 1: outside limits"), "r2": ("square", PAL["r2"], "Rule 2: 8+ run"),
-              "r3": ("triangle-up", PAL["r3"], "Rule 3: 3 of 4 beyond 1σ"), "r4": ("diamond", PAL["r4"], "Rule 4: 2 of 3 beyond 2σ")}
+PAL = dict(series="#2a78d6", mr="#eb6834", cl="#0b0b0b", limit="#52514e", baseline="#cde2fb", excluded="#898781",
+           r1="#d03b3b", r2="#6250d6", r3="#fab219", r4="#ec835a")
+RULE_LABEL = {"r1": "Rule 1: outside limits", "r2": "Rule 2: 8+ run", "r3": "Rule 3: 3 of 4 beyond 1σ", "r4": "Rule 4: 2 of 3 beyond 2σ"}
+RULE_SHAPE = {"r1": "cross", "r2": "square", "r3": "triangle-up", "r4": "diamond"}
+STATE_COLORS = {"shift": "#e07070", "one_off": "#f5b89a", "ended": "#fde7a8", "watch": "#fde7a8", "ramping": "#cde2fb",
+                "noise": "#dfe9d8", "insufficient": "#f1f0ec"}
 
 
-def _spans(mask: np.ndarray, weeks: pd.DatetimeIndex):
+def _spans(mask: np.ndarray, weeks: pd.DatetimeIndex, kind: str) -> List[dict]:
     out, i, n = [], 0, len(mask)
     while i < n:
         if mask[i]:
             j = i
             while j + 1 < n and mask[j + 1]:
                 j += 1
-            out.append((weeks[i], weeks[j] + pd.Timedelta(days=6)))
+            out.append(dict(start=weeks[i], end=weeks[j] + pd.Timedelta(days=7), kind=kind))
             i = j + 1
         else:
             i += 1
     return out
 
 
-def xmr_figure(res: XmRResult, metric: Metric, title: str, hover_context: Optional[List[str]] = None,
-               show_mr: bool = True, height: int = 420, subtitle: str = "") -> go.Figure:
+def xmr_figure(res: XmRResult, metric: Metric, title: str, hover_context: Optional[Tuple[List[str], List[str]]] = None,
+               show_mr: bool = True, height: int = 300, subtitle: str = ""):
+    """Altair XmR chart: value line and points (hollow = provisional), central line, dashed limits, shaded baseline,
+    grey known-cause windows, one marker shape per rule, and a tooltip that carries the input context on output charts."""
     d = res.df
     weeks = d.index
     fmt = metric.format
-    fig = make_subplots(rows=2 if show_mr else 1, cols=1, shared_xaxes=True,
-                        row_heights=[0.7, 0.3] if show_mr else [1.0], vertical_spacing=0.06)
-    for s, e in _spans(d["baseline"].values, weeks):
-        fig.add_vrect(x0=s, x1=e, fillcolor=PAL["baseline"], line_width=0, layer="below", row=1, col=1)
-    for k, (s, e) in enumerate(_spans(d["excluded"].values, weeks)):
-        fig.add_vrect(x0=s, x1=e, fillcolor=PAL["excluded"], line_width=0, layer="below", row=1, col=1,
-                      annotation_text="excluded" if k == 0 else "", annotation_position="top left", annotation_font_size=10)
-    fig.add_trace(go.Scatter(x=weeks, y=d["unpl"], mode="lines", line=dict(color=PAL["limit"], dash="dash", width=1),
-                             name="natural process limits", hoverinfo="skip"), row=1, col=1)
-    fig.add_trace(go.Scatter(x=weeks, y=d["lnpl"], mode="lines", line=dict(color=PAL["limit"], dash="dash", width=1),
-                             showlegend=False, hoverinfo="skip"), row=1, col=1)
-    fig.add_trace(go.Scatter(x=weeks, y=d["cl"], mode="lines", line=dict(color=PAL["cl"], width=1.3),
-                             name="central line", hoverinfo="skip"), row=1, col=1)
-    ctx = hover_context or ["" for _ in weeks]
-    custom = np.array(list(zip([fmt(v) for v in d["x"]], [fmt(v) for v in d["cl"]], [fmt(v) for v in d["lnpl"]],
-                               [fmt(v) for v in d["unpl"]], ctx, ["provisional (still maturing)" if p else "" for p in d["provisional"]])),
-                      dtype=object)
-    hover = ("<b>week of %{x|%Y-%m-%d}</b><br>value %{customdata[0]}<br>expected %{customdata[2]} to %{customdata[3]} "
-             "(centre %{customdata[1]})<br><i>%{customdata[5]}</i>")
+    df = pd.DataFrame({
+        "week": weeks, "value": d["x"].values, "cl": d["cl"].values, "unpl": d["unpl"].values, "lnpl": d["lnpl"].values,
+        "mr": d["mr"].values, "mr_cl": d["mr_cl"].values, "mr_url": d["mr_url"].values,
+        "week of": [w.strftime("%Y-%m-%d") for w in weeks],
+        "value ": [fmt(v) for v in d["x"].values],
+        "expected": [f"{fmt(lo)} to {fmt(hi)} (centre {fmt(c)})" for lo, hi, c in zip(d["lnpl"].values, d["unpl"].values, d["cl"].values)],
+        "note": np.where(d["provisional"].values, "provisional (still maturing)", np.where(d["excluded"].values, "excluded (known cause)", "")),
+        "fill": np.where(d["provisional"].values, "white", PAL["series"]),
+    })
+    tooltip = [alt.Tooltip("week of:N"), alt.Tooltip("value :N", title="value"), alt.Tooltip("expected:N"), alt.Tooltip("note:N")]
     if hover_context is not None:
-        hover += "<br><b>Input context</b><br>%{customdata[4]}"
-    hover += "<extra></extra>"
-    fig.add_trace(go.Scatter(x=weeks, y=d["x"], mode="lines+markers", name=metric.label, line=dict(color=PAL["series"], width=1.5),
-                             marker=dict(size=6, color=["white" if p else PAL["series"] for p in d["provisional"]],
-                                         line=dict(color=PAL["series"], width=1.5)),
-                             customdata=custom, hovertemplate=hover), row=1, col=1)
-    for r, (sym, col, lab) in RULE_STYLE.items():
+        df["input context"] = hover_context[0]
+        df["previous week"] = hover_context[1]
+        tooltip += [alt.Tooltip("input context:N"), alt.Tooltip("previous week:N")]
+    yfmt = ".0%" if metric.fmt.endswith("%}") else ("$,.0f" if metric.fmt.startswith("$") else ",.0f")
+    x = alt.X("week:T", title=None)
+    base = alt.Chart(df)
+    spans = pd.DataFrame(_spans(d["baseline"].values, weeks, "baseline") + _spans(d["excluded"].values, weeks, "excluded"))
+    layers = []
+    if len(spans):
+        layers.append(alt.Chart(spans).mark_rect(opacity=0.35).encode(
+            x=alt.X("start:T"), x2="end:T",
+            color=alt.Color("kind:N", scale=alt.Scale(domain=["baseline", "excluded"], range=[PAL["baseline"], PAL["excluded"]]), legend=None)))
+    layers += [
+        base.mark_line(strokeDash=[5, 4], color=PAL["limit"], size=1).encode(x=x, y="unpl:Q"),
+        base.mark_line(strokeDash=[5, 4], color=PAL["limit"], size=1).encode(x=x, y="lnpl:Q"),
+        base.mark_line(color=PAL["cl"], size=1.3).encode(x=x, y="cl:Q"),
+        base.mark_line(color=PAL["series"], size=1.5).encode(x=x, y=alt.Y("value:Q", title=metric.label, axis=alt.Axis(format=yfmt))),
+        base.mark_point(size=42, filled=True, opacity=1, stroke=PAL["series"], strokeWidth=1.5).encode(
+            x=x, y="value:Q", fill=alt.Fill("fill:N", scale=None), tooltip=tooltip),
+    ]
+    # rule markers sit on top of the value points, so they carry the same tooltip plus the rule name
+    sig_parts = []
+    for r in ("r1", "r2", "r3", "r4"):
         m = d[r].values & ~np.isnan(d["x"].values)
         if m.any():
-            fig.add_trace(go.Scatter(x=weeks[m], y=d["x"].values[m], mode="markers", name=lab,
-                                     marker=dict(symbol=sym, size=11 if r == "r1" else 9, color=col, line=dict(color="white", width=1)),
-                                     hoverinfo="skip"), row=1, col=1)
-    if show_mr:
-        fig.add_trace(go.Scatter(x=weeks, y=d["mr"], mode="lines+markers", name="moving range", line=dict(color=PAL["mr"], width=1),
-                                 marker=dict(size=4), hovertemplate="mR %{y:.3g}<extra></extra>"), row=2, col=1)
-        fig.add_trace(go.Scatter(x=weeks, y=d["mr_url"], mode="lines", line=dict(color=PAL["limit"], dash="dash", width=1),
-                                 name="upper range limit", hoverinfo="skip"), row=2, col=1)
-        fig.add_trace(go.Scatter(x=weeks, y=d["mr_cl"], mode="lines", line=dict(color=PAL["cl"], width=1), showlegend=False,
-                                 hoverinfo="skip"), row=2, col=1)
-    fig.update_layout(title=dict(text=title + (f"<br><sup>{subtitle}</sup>" if subtitle else ""), x=0.01, font=dict(size=14)),
-                      height=height, margin=dict(l=50, r=20, t=70, b=30), legend=dict(orientation="h", y=-0.12, font=dict(size=10)),
-                      hovermode="closest", plot_bgcolor="white", paper_bgcolor="white")
-    fig.update_xaxes(showgrid=True, gridcolor="#eeede8")
-    fig.update_yaxes(showgrid=True, gridcolor="#eeede8")
-    if metric.fmt.endswith("%}"):
-        fig.update_yaxes(tickformat=".0%", row=1, col=1)
-    return fig
+            part = df.loc[m].copy()
+            part["rule"] = RULE_LABEL[r]
+            sig_parts.append(part)
+    if sig_parts:
+        sig = pd.concat(sig_parts)
+        present = [RULE_LABEL[r] for r in ("r1", "r2", "r3", "r4") if RULE_LABEL[r] in set(sig["rule"])]
+        layers.append(alt.Chart(sig).mark_point(size=120, filled=True, opacity=1, stroke="white", strokeWidth=1).encode(
+            x=x, y="value:Q", tooltip=[alt.Tooltip("rule:N")] + tooltip,
+            shape=alt.Shape("rule:N", scale=alt.Scale(domain=present, range=[RULE_SHAPE[r] for r in ("r1", "r2", "r3", "r4") if RULE_LABEL[r] in present]),
+                            legend=alt.Legend(title=None, orient="bottom")),
+            color=alt.Color("rule:N", scale=alt.Scale(domain=present, range=[PAL[r] for r in ("r1", "r2", "r3", "r4") if RULE_LABEL[r] in present]), legend=None)))
+    top = alt.layer(*layers).properties(width="container", height=height,
+                                       title=alt.TitleParams(title, subtitle=subtitle or None, anchor="start", fontSize=14, subtitleFontSize=11, subtitleColor="#52514e"))
+    if not show_mr:
+        return top
+    mr_panel = alt.layer(
+        base.mark_line(color=PAL["mr"], size=1).encode(x=x, y=alt.Y("mr:Q", title="moving range")),
+        base.mark_point(color=PAL["mr"], size=14).encode(x=x, y="mr:Q", tooltip=[alt.Tooltip("week of:N"), alt.Tooltip("mr:Q", title="mR", format=",.3g")]),
+        base.mark_line(color=PAL["cl"], size=1).encode(x=x, y="mr_cl:Q"),
+        base.mark_line(strokeDash=[5, 4], color=PAL["limit"], size=1).encode(x=x, y="mr_url:Q"),
+    ).properties(width="container", height=max(90, height // 3))
+    return alt.vconcat(top, mr_panel, spacing=4).resolve_scale(x="shared")
 
 
-def state_heatmap(grid: pd.DataFrame, narr: Dict[tuple, str], title: str) -> go.Figure:
-    code = {"shift": 4, "one_off": 3, "ended": 2, "watch": 2, "ramping": 1, "noise": 0}
-    z = np.array([[code.get(grid.iloc[i, j], -1) for j in range(grid.shape[1])] for i in range(grid.shape[0])])
-    text = [[narr.get((e, m), "") for m in grid.columns] for e in grid.index]
-    fig = go.Figure(go.Heatmap(
-        z=z, x=list(grid.columns), y=list(grid.index), text=text, hovertemplate="%{y}<br>%{x}<br>%{text}<extra></extra>",
-        zmin=-1, zmax=4, showscale=False, xgap=2, ygap=2,
-        colorscale=[[0.0, "#f1f0ec"], [0.2, "#f1f0ec"], [0.2, "#dfe9d8"], [0.4, "#dfe9d8"], [0.4, "#cde2fb"], [0.6, "#cde2fb"],
-                    [0.6, "#fde7a8"], [0.8, "#fde7a8"], [0.8, "#e07070"], [1.0, "#e07070"]]))
-    fig.update_layout(title=dict(text=title, x=0.01, font=dict(size=14)), height=max(260, 28 * len(grid.index) + 120),
-                      margin=dict(l=10, r=10, t=60, b=10), xaxis=dict(side="top", tickangle=-35, tickfont=dict(size=10)),
-                      yaxis=dict(autorange="reversed", tickfont=dict(size=10)), plot_bgcolor="white", paper_bgcolor="white")
-    return fig
+def state_heatmap(grid: pd.DataFrame, narr: Dict[tuple, str], title: str):
+    """Entity x metric grid of states; hover shows the narration sentence."""
+    long = grid.reset_index().melt(id_vars="entity", var_name="metric", value_name="state")
+    long["state"] = long["state"].fillna("insufficient")
+    long["narration"] = [narr.get((e, m), "") for e, m in zip(long["entity"], long["metric"])]
+    long["state label"] = long["state"].map(STATE_LABEL)
+    order = list(STATE_COLORS)
+    chart = alt.Chart(long).mark_rect(stroke="white", strokeWidth=2).encode(
+        x=alt.X("metric:N", sort=list(grid.columns), title=None, axis=alt.Axis(orient="top", labelAngle=-35, labelLimit=160, labelOverlap=False)),
+        y=alt.Y("entity:N", sort=list(grid.index), title=None, axis=alt.Axis(labelLimit=220, labelOverlap=False)),
+        color=alt.Color("state:N", scale=alt.Scale(domain=order, range=[STATE_COLORS[k] for k in order]),
+                        legend=alt.Legend(title=None, orient="bottom", labelExpr="{'shift':'Shift','one_off':'One-off','ended':'Ended run','watch':'Watch','ramping':'Ramping','noise':'Noise','insufficient':'n/a'}[datum.label]")),
+        tooltip=[alt.Tooltip("entity:N"), alt.Tooltip("metric:N"), alt.Tooltip("state label:N", title="state"), alt.Tooltip("narration:N")],
+    ).properties(width="container", height=max(220, 24 * len(grid.index) + 60),
+                 title=alt.TitleParams(title, anchor="start", fontSize=14))
+    return chart
 
 
 # =====================================================================================================
@@ -1019,16 +1039,16 @@ def compute(level: str, settings_key: str, scope_hash: int, max_entities: int, _
     return entities, frames, results, table
 
 
-def _plot(fig):
-    """st.plotly_chart with the width argument this Streamlit version understands."""
+def _plot(chart):
+    """st.altair_chart with the width argument this Streamlit version understands."""
     try:
         major, minor = (int(v) for v in st.__version__.split(".")[:2])
     except Exception:
         major, minor = 1, 0
     if (major, minor) >= (1, 49):
-        st.plotly_chart(fig, width="stretch")
+        st.altair_chart(chart, width="stretch")
     else:
-        st.plotly_chart(fig, use_container_width=True)
+        st.altair_chart(chart, use_container_width=True)
 
 
 def _md(text: str) -> str:
@@ -1164,7 +1184,7 @@ def main():
                 st.caption(f"Showing the 60 largest of {len(grid.index)} entities by spend; use Drill-down for the rest.")
                 top = entities.sort_values("spend_total", ascending=False)["entity_name"].head(60)
                 grid = grid.loc[[e for e in top if e in grid.index]]
-            _plot(state_heatmap(grid, narr, "Shift (red) · one-off / ended run (orange) · ramping (blue) · noise (green) · n/a (grey)"))
+            _plot(state_heatmap(grid, narr, "State per entity and metric over the review window"))
             st.markdown("**Executive summary** — every sustained shift, one-off and ended run, in plain words:")
             for r in sig.head(40).itertuples():
                 st.markdown(_md(f"- {'🟥' if r.state == 'shift' else '🟧'} **{r.entity} · {r.metric}** — {r.narration}"))

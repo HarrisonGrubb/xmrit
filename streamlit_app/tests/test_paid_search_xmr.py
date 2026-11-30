@@ -97,5 +97,11 @@ def test_pipeline_on_demo_data_finds_the_injected_events():
     assert demo.loc["conversions", "state"] in ("shift", "one_off")
     spring = frames[entities.loc[entities["entity_name"].str.startswith("Springfield01"), "entity_id"].iloc[0]]
     assert spring["no_spend_campaigns"].max() >= 1          # the injected pause is visible as context
-    ctx = app.context_text(app.input_context(results, demo["entity_id"].iloc[0], frames[demo["entity_id"].iloc[0]], weeks, app.METRICS), weeks)
-    assert "Lost IS (budget) ▲" in ctx[-1]
+    this_wk, prev_wk = app.context_text(app.input_context(results, demo["entity_id"].iloc[0], frames[demo["entity_id"].iloc[0]], weeks, app.METRICS), weeks)
+    assert "Lost IS (budget) ▲" in this_wk[-1]
+    m = app.METRIC_BY_KEY["conversions"]
+    chart = app.xmr_figure(results[(demo["entity_id"].iloc[0], "conversions")], m, "t", hover_context=(this_wk, prev_wk), subtitle="s")
+    spec = chart.to_dict()                                   # renders without plotly; tooltip carries the context column
+    assert "input context" in str(spec)
+    grid = app.state_grid(table, app.INPUT_METRICS + app.OUTPUT_METRICS)
+    assert app.state_heatmap(grid, {}, "t").to_dict()
