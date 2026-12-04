@@ -95,10 +95,14 @@ def test_pipeline_on_demo_data_finds_the_injected_events():
     demo = table[table["entity"].str.startswith("Demoville00")].set_index("metric_key")
     assert demo.loc["budget_lost_is", "state"] == "shift" and demo.loc["budget_lost_is", "direction"] == "up"
     assert demo.loc["conversions", "state"] in ("shift", "one_off")
+    assert app.METRIC_BY_KEY["budget_lost_is"].role == "output" and app.METRIC_BY_KEY["pacing"].role == "input"
+    prio = app.priorities(table, frames, weeks[-1])
+    top = prio[prio["entity"].str.startswith("Demoville00")].iloc[0]
+    assert top["pattern"] in ("budget_capped", "budget_cut_binding") and top["conversions_vs_expected"] < 0 and top["scope"] == "local"
     spring = frames[entities.loc[entities["entity_name"].str.startswith("Springfield01"), "entity_id"].iloc[0]]
     assert spring["no_spend_campaigns"].max() >= 1          # the injected pause is visible as context
     this_wk, prev_wk = app.context_text(app.input_context(results, demo["entity_id"].iloc[0], frames[demo["entity_id"].iloc[0]], weeks, app.METRICS), weeks)
-    assert "Lost IS (budget) ▲" in this_wk[-1]
+    assert "Spend ($) ▼" in this_wk[-1]          # levers appear in the context; outputs do not
     m = app.METRIC_BY_KEY["conversions"]
     chart = app.xmr_figure(results[(demo["entity_id"].iloc[0], "conversions")], m, "t", hover_context=(this_wk, prev_wk), subtitle="s")
     spec = chart.to_dict()                                   # renders without plotly; tooltip carries the context column
