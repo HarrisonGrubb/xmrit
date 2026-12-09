@@ -1,7 +1,11 @@
 # Paid search XmR (Streamlit in Snowflake)
 
-One file, `paid_search_xmr.py`, that applies XmR process-behaviour charts to Google paid search at the weekly grain. It
-splits metrics into **inputs** (the levers you set: spend, budget capacity, pacing, allocation across Alpha / Beta-Broad /
+One file, `paid_search_xmr.py`, that applies XmR process-behaviour charts to Google paid search at the weekly grain.
+
+The third-pass redesign (`REDESIGN.md`) is landing in steps. Step 1 is in: an **Overview** tab that judges the four funnel
+questions (impressions, clicks, conversions, cost per action) with XmR charts at the enterprise and attributes the gap in
+conversions and in cost per conversion to funnel stages and to locations or tactics by exact arithmetic, and an **Explain**
+tab that does the same for any funnel metric. The older tabs remain until step 3. Those tabs still split metrics into **inputs** (the levers you set: spend, budget capacity, pacing, allocation across Alpha / Beta-Broad /
 Beta-Exact) and **outputs** (demand, impressions, impression share and where it was lost, clicks, CTR, CPC, Google
 conversions, conversion rate, cost per conversion), tells you in plain words what moved in the review window, shows on
 every output chart which levers moved in the same week, and opens with a **Priorities** tab that matches each entity's
@@ -36,6 +40,7 @@ python -m pytest tests -q
 | 4. campaign → location | the name parser; replaced by the mapping table when `LOCATION_MAP_TABLE` is set |
 | 5. data | the SQL, demo data, complete-week logic, scope aggregation |
 | 6. analysis | review windows, running every chart, hover context, paused-campaign context |
+| 6b. decomposition | funnel trees, stage contributions (log-mean), entity contributions (within / mix), pure and unit-tested |
 | 7. charts | Altair renderings (no extra packages) |
 | 8. UI | sidebar, tabs |
 

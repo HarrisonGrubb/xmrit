@@ -109,3 +109,138 @@ def test_pipeline_on_demo_data_finds_the_injected_events():
     assert "input context" in str(spec)
     grid = app.state_grid(table, app.INPUT_METRICS + app.OUTPUT_METRICS)
     assert app.state_heatmap(grid, {}, "t").to_dict()
+
+
+# ---------------------------------------------------------------- step 1: decomposition, tactic level, new tabs
+def _sums(**kw):
+    s = pd.Series({c: 0.0 for c in app.ADDITIVE_COLUMNS})
+    s.update(pd.Series(kw, dtype=float))
+    return s
+
+
+def test_stage_decomposition_sums_to_the_gap_exactly():
+    base = _sums(eligible_impressions=100000, impressions=50000, clicks=4000, conversions=1000, cost=36000,
+                 budget_lost_impressions=30000, rank_lost_impressions=20000)
+    rev = _sums(eligible_impressions=120000, impressions=54000, clicks=4860, conversions=972, cost=48600,
+                budget_lost_impressions=46000, rank_lost_impressions=20000)
+    d = app.stage_decomposition(base, rev, "conversions", 1.0)
+    assert d.kind == "log" and abs(d.gap - (972 - 1000)) < 1e-9
+    assert abs(sum(p.contribution for p in d.parts) - d.gap) < 1e-9
+    parts = {p.key: p.contribution for p in d.parts}
+    # demand up, share 50% -> 45%, CTR 8% -> 9%, conversion rate 25% -> 20%
+    assert parts["eligible_impressions"] > 0 and parts["impression_share"] < 0 and parts["ctr"] > 0 and parts["conv_rate"] < 0
+    d2 = app.stage_decomposition(base, rev, "cost_per_conv", 1.0)
+    assert abs(d2.gap - (50 - 36)) < 1e-9 and abs(sum(p.contribution for p in d2.parts) - d2.gap) < 1e-9
+    assert {p.key: p.contribution > 0 for p in d2.parts} == {"cpm": True, "ctr": False, "conv_rate": True}
+    d3 = app.stage_decomposition(base, rev, "impression_share", 1.0)
+    assert d3.kind == "additive" and abs(sum(p.contribution for p in d3.parts) + d3.residual - d3.gap) < 1e-12
+    assert abs(d3.residual) < 1e-12 and abs(d3.gap - (-0.05)) < 1e-12
+    # a baseline twice as long with the same weekly level gives the same answer once scaled to the review window
+    d4 = app.stage_decomposition(base * 2, rev, "conversions", 0.5)
+    assert abs(d4.gap - d.gap) < 1e-9 and all(abs(a.contribution - b.contribution) < 1e-9 for a, b in zip(d.parts, d4.parts))
+    rev0 = rev.copy(); rev0["conversions"] = 0.0
+    assert app.stage_decomposition(base, rev0, "conversions", 1.0) is None       # no finite log: gap without a split
+    assert app.stage_decomposition(base, rev, "ctr", 1.0) is None                # a base factor has no tree
+    assert abs(app.metric_from_sums(rev, app.METRIC_BY_KEY["cpm"]) - 900.0) < 1e-9
+
+
+def test_entity_contributions_add_up_for_volumes_and_rates():
+    weeks = _weeks(40)
+    win = app.build_windows(weeks, app.Settings(exclusions=[], phase_starts=[], judge_weeks=8, baseline_weeks=26), np.zeros(40, dtype=bool))
+    rng = np.random.default_rng(5)
+    frames = {}
+    for i, ent in enumerate(["a", "b", "c"]):
+        g = pd.DataFrame(0.0, index=weeks, columns=app.ADDITIVE_COLUMNS)
+        g["impressions"] = 1000 * (i + 1) + rng.normal(0, 20, 40)
+        g["clicks"] = g["impressions"] * (0.05 + 0.02 * i)
+        g["conversions"] = g["clicks"] * 0.2
+        g["cost"] = g["clicks"] * 5
+        g["eligible_impressions"] = g["impressions"] * 2
+        if ent == "c":
+            g.loc[weeks[:32], :] = np.nan                   # c opens at the start of the review window
+        frames[ent] = g
+    names = {"a": "A", "b": "B", "c": "C"}
+    ent = sum(frames[k].fillna(0.0) for k in frames)
+    base_mask, rev_mask, scale = app.window_masks(win)
+    m = app.METRIC_BY_KEY["conversions"]
+    t, total = app.entity_contributions(frames, names, m, win)
+    ent_gap = ent.loc[rev_mask, "conversions"].sum() - ent.loc[base_mask, "conversions"].sum() * scale
+    assert abs(t["contribution"].sum() - ent_gap) < 1e-6 and abs(total["gap"] - ent_gap) < 1e-6
+    assert t.loc[t["entity_id"] == "c", "contribution"].iloc[0] > 0          # a new entity contributes what it delivered
+    m = app.METRIC_BY_KEY["ctr"]
+    t, total = app.entity_contributions(frames, names, m, win)
+    R0 = ent.loc[base_mask, "clicks"].sum() / ent.loc[base_mask, "impressions"].sum()
+    R1 = ent.loc[rev_mask, "clicks"].sum() / ent.loc[rev_mask, "impressions"].sum()
+    assert abs((t["within"] + t["mix"]).sum() - (R1 - R0)) < 1e-12 and abs(total["gap"] - (R1 - R0)) < 1e-12
+    c = t[t["entity_id"] == "c"].iloc[0]
+    assert abs(c["within"]) < 1e-12 and c["mix"] > 0      # no baseline denominator: within is zero; c's 9% CTR gained weight
+    m = app.METRIC_BY_KEY["cpm"]
+    t, total = app.entity_contributions(frames, names, m, win)
+    assert abs(total["review"] - ent.loc[rev_mask, "cost"].sum() / ent.loc[rev_mask, "impressions"].sum() * 1000) < 1e-9
+    assert app.signed(app.METRIC_BY_KEY["cost_per_conv"], 14.0) == "+$14.00"
+    assert app.signed(app.METRIC_BY_KEY["ctr"], -0.003) == "-0.30 pts"
+    assert app.signed(app.METRIC_BY_KEY["conversions"], -28.4) == "-28"
+
+
+def test_tactic_level_sums_to_the_enterprise_and_keeps_shared_campaigns_whole():
+    weekly, status = app.demo_weekly()
+    cmap = app.derive_location_map(weekly[["campaign_id", "campaign_name"]].drop_duplicates())
+    mapped = app.attach_mapping(weekly, cmap)
+    weeks = app.complete_weeks(mapped, status["max_date"])
+    win = app.build_windows(weeks, app.Settings(exclusions=[], phase_starts=[]), app.provisional_weeks(weeks, status["max_date"], 7))
+    agg_t, ent_t = app.aggregate(mapped, "tactic", weeks, win.judge_start, 52)
+    agg_e, _ = app.aggregate(mapped, "enterprise", weeks, win.judge_start, 52)
+    assert set(agg_t["entity_id"]) == {"alpha", "broad"} and set(ent_t["entity_name"]) == {"Alpha", "Beta-Broad"}
+    for c in ("cost", "conversions", "eligible_impressions"):
+        assert abs(agg_t[c].sum() - agg_e[agg_e["entity_id"] == "all"][c].sum()) < 1e-6
+    one = weekly.iloc[[0]].copy()
+    one["campaign_id"], one["campaign_name"], one["cost"] = "s1", "VEG_NBS_Tier3_DenverCO/DTC_Shared_Alpha", 100.0
+    mp = app.attach_mapping(one, app.derive_location_map(one[["campaign_id", "campaign_name"]]))
+    assert len(mp) == 2 and abs(mp["cost"].sum() - 100.0) < 1e-9                       # two halves on the location path
+    agg_s, _ = app.aggregate(mp, "tactic", pd.DatetimeIndex(one["week_start"]), one["week_start"].iloc[0], 52)
+    assert len(agg_s) == 1 and abs(agg_s["cost"].iloc[0] - 100.0) < 1e-9                # whole on the tactic path
+    assert app.series_from_frame(pd.DataFrame({"cost": [10.0], "impressions": [2000.0]}), "cost", "impressions", 500, 1000.0).iloc[0] == 5.0
+
+
+def test_demo_decomposition_points_at_the_capped_location_and_its_lost_share():
+    weekly, status = app.demo_weekly()
+    cmap = app.derive_location_map(weekly[["campaign_id", "campaign_name"]].drop_duplicates())
+    mapped = app.attach_mapping(weekly, cmap)
+    settings = app.Settings(exclusions=[], phase_starts=[])
+    weeks = app.complete_weeks(mapped, status["max_date"])
+    win = app.build_windows(weeks, settings, app.provisional_weeks(weeks, status["max_date"], 7))
+    agg, entities = app.aggregate(mapped, "location", weeks, win.judge_start, 52)
+    frames = app.entity_frames(agg, weeks)
+    names = dict(zip(entities["entity_id"], entities["entity_name"]))
+    results, table = app.run_level(entities, frames, "location", win, settings, app.METRICS)
+    m = app.METRIC_BY_KEY["conversions"]
+    t, total = app.entity_contributions(frames, names, m, win)
+    demo_id = entities.loc[entities["entity_name"].str.startswith("Demoville00"), "entity_id"].iloc[0]
+    neg = t[t["contribution"] < 0]
+    assert neg.iloc[0]["entity_id"] == demo_id                                           # the capped location leads the losses
+    base_mask, rev_mask, scale = app.window_masks(win)
+    g = frames[demo_id]
+    d = app.stage_decomposition(app.window_sums(g, base_mask), app.window_sums(g, rev_mask), "conversions", scale)
+    parts = {p.key: p.contribution for p in d.parts}
+    assert min(parts, key=parts.get) == "impression_share" and abs(parts["eligible_impressions"]) < abs(parts["impression_share"]) / 3
+    d_is = app.stage_decomposition(app.window_sums(g, base_mask), app.window_sums(g, rev_mask), "impression_share", scale)
+    is_parts = {p.key: p.contribution for p in d_is.parts}
+    assert is_parts["budget_lost_is"] < 0 and abs(is_parts["rank_lost_is"]) < abs(is_parts["budget_lost_is"]) / 3
+    assert "entities signal" in app.breadth(table, "conversions")
+    chart = app.contribution_chart(d, m, "t")
+    assert "contribution" in str(chart.to_dict())
+    # the Explain table's state merge keeps every entity and labels ramping ones
+    t2 = app._with_states(t, table, "conversions")
+    assert len(t2) == len(t) and set(t2["state_text"]).issubset(set(app.STATE_LABEL.values()) | {"Ramping"} | {s + a for s in app.STATE_LABEL.values() for a in (" ▲", " ▼")})
+
+
+def test_app_runs_headless_on_demo_data():
+    from streamlit.testing.v1 import AppTest
+    os.environ["XMR_DEMO"] = "1"
+    at = AppTest.from_file(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "paid_search_xmr.py"), default_timeout=600)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    labels = [t.label for t in at.tabs]
+    assert labels[:2] == ["Overview", "Explain"]
+    text = " ".join(str(m.value) for m in at.markdown)
+    assert "The funnel this window" in text and "Why it moved" in text and "Who moved it" in text
