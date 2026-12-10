@@ -244,3 +244,115 @@ def test_app_runs_headless_on_demo_data():
     assert labels[:2] == ["Overview", "Explain"]
     text = " ".join(str(m.value) for m in at.markdown)
     assert "The funnel this window" in text and "Why it moved" in text and "Who moved it" in text
+
+
+# ---------------------------------------------------------------- step 2: change events, the moving-range rule, drill-down
+def _demo_pipeline():
+    weekly, status = app.demo_weekly()
+    cmap = app.derive_location_map(weekly[["campaign_id", "campaign_name"]].drop_duplicates())
+    mapped = app.attach_mapping(weekly, cmap)
+    settings = app.Settings(exclusions=[], phase_starts=[])
+    weeks = app.complete_weeks(mapped, status["max_date"])
+    win = app.build_windows(weeks, settings, app.provisional_weeks(weeks, status["max_date"], 7))
+    return weekly, mapped, settings, weeks, win
+
+
+def test_events_from_daily_changes_and_the_weekly_fallback():
+    ch = pd.DataFrame(dict(change_date=["2026-03-03", "2026-03-10", "2026-03-10"], campaign_id=["1", "1", "2"],
+                           budget=[200.0, 200.0, 50.0], prev_budget=[150.0, 200.0, 50.0],
+                           status=["ENABLED", "PAUSED", "ENABLED"], prev_status=["ENABLED", "ENABLED", "ENABLED"],
+                           strategy=["MAXIMIZE_CONVERSIONS", "MAXIMIZE_CONVERSIONS", "TARGET_CPA"],
+                           prev_strategy=["MAXIMIZE_CONVERSIONS", "MAXIMIZE_CONVERSIONS", "MAXIMIZE_CONVERSIONS"]))
+    ev = app.events_from_changes(ch)
+    assert list(ev["kind"]) == ["budget", "status", "strategy"]
+    assert ev.iloc[0]["week_start"] == pd.Timestamp("2026-03-02") and ev.iloc[0]["text"] == "daily budget $150 → $200"
+    assert ev.iloc[1]["text"] == "paused" and ev.iloc[2]["text"] == "bid strategy MAXIMIZE_CONVERSIONS → TARGET_CPA"
+    assert "LAG(budget)" in app.changes_sql() and app.events_from_changes(pd.DataFrame()).empty
+    weekly, mapped, settings, weeks, win = _demo_pipeline()
+    ev = app.events_from_weekly(weekly)
+    cap = ev[ev["campaign_id"].str.startswith("demo000") & (ev["kind"] == "budget")]
+    assert len(cap) == 2 and set(cap["week_start"]) == {weeks[92]} and (cap["new"] < cap["old"]).all()      # Demoville00 cut
+    up = ev[ev["campaign_id"].str.startswith("demo002") & (ev["kind"] == "budget")]
+    assert len(up) == 2 and set(up["week_start"]) == {weeks[98]} and (up["new"] > up["old"]).all()           # Riverton02 raise
+    pause = ev[(ev["campaign_id"] == "demo001A") & (ev["kind"] == "status")]
+    assert list(pause["text"]) == ["paused", "enabled again"] and list(pause["week_start"]) == [weeks[96], weeks[100]]
+    now = ev[ev["campaign_id"].str.startswith("demo004") & (ev["kind"] == "budget")]
+    assert len(now) == 2 and set(now["week_start"]) == {weeks[104]}                                             # Oakridge04 raise, latest week
+    assert len(ev[ev["kind"] == "budget"]) == 6                                                                # budgets are otherwise flat
+    allev = app.derive_events(mapped, ev)
+    opened_later = weekly.groupby("campaign_id")["week_start"].min()
+    opened_later = set(opened_later[opened_later > weekly["week_start"].min()].index)
+    assert set(allev.loc[allev["kind"] == "launch", "campaign_id"]) == opened_later                           # only launches we saw
+    assert allev[(allev["campaign_id"] == "demo001A") & (allev["week_start"] == weeks[96]) & (allev["kind"] == "no_spend")].empty
+    assert allev["always"].eq(allev["kind"] != "budget").all() and allev["campaign_name"].notna().all()
+
+
+def test_budget_change_rule_flat_history_flags_any_edit_wobbly_history_filters_small_ones():
+    weeks = _weeks(40)
+    win = app.build_windows(weeks, app.Settings(exclusions=[], phase_starts=[], judge_weeks=8, baseline_weeks=26), np.zeros(40, dtype=bool))
+    flat = pd.Series(1000.0, index=weeks)
+    flat.iloc[35:] = 1010.0                                              # a 1% edit on a flat history
+    delta, meaningful, url = app.budget_change_rule(flat, win)
+    assert url == 0.0 and bool(meaningful.iloc[35]) and int(meaningful.sum()) == 1
+    rng = np.random.default_rng(2)
+    wob = pd.Series(1000 + rng.normal(0, 30, 40), index=weeks)
+    wob.iloc[35:] += 10                                                  # the same edit on a wobbly history
+    delta, meaningful, url = app.budget_change_rule(wob, win)
+    assert url > 50 and not bool(meaningful.iloc[35])
+    wob.iloc[37:] += 400
+    delta, meaningful, url = app.budget_change_rule(wob, win)
+    assert bool(meaningful.iloc[37])
+
+
+def test_entity_events_rollup_markers_and_children_on_demo():
+    weekly, mapped, settings, weeks, win = _demo_pipeline()
+    events = app.derive_events(mapped, app.events_from_weekly(weekly))
+    agg, entities = app.aggregate(mapped, "location", weeks, win.judge_start, 52)
+    frames = app.entity_frames(agg, weeks)
+    ids = {k: entities.loc[entities["entity_name"].str.startswith(k), "entity_id"].iloc[0] for k in ("Demoville00", "Springfield01", "Riverton02")}
+    cids = lambda loc: mapped.loc[mapped["location_id"] == loc, "campaign_id"].unique()
+    ee = app.entity_events(events, cids(ids["Demoville00"]), frames[ids["Demoville00"]], win)
+    assert bool(ee.weekly.loc[weeks[92], "meaningful"]) and ee.weekly.loc[weeks[92], "delta"] < 0
+    assert ee.weekly.loc[weeks[92], "text"].startswith("Budget capacity -$") and "Demoville00TX Alpha" in ee.weekly.loc[weeks[92], "text"]
+    assert int(ee.weekly["meaningful"].sum()) == 1
+    assert 0 < ee.url < abs(ee.weekly.loc[weeks[92], "delta"])      # the cut sits inside the baseline, so the threshold is not zero
+    ee_s = app.entity_events(events, cids(ids["Springfield01"]), frames[ids["Springfield01"]], win)
+    assert "Paused: Springfield01CA Alpha" in ee_s.weekly.loc[weeks[96], "text"]
+    assert "Enabled again: Springfield01CA Alpha" in ee_s.weekly.loc[weeks[100], "text"]
+    ee_r = app.entity_events(events, cids(ids["Riverton02"]), frames[ids["Riverton02"]], win)
+    assert bool(ee_r.weekly.loc[weeks[98], "meaningful"]) and ee_r.weekly.loc[weeks[98], "delta"] > 0 and "+30%" in ee_r.weekly.loc[weeks[98], "text"]
+    marks = app.event_marks(ee)
+    assert weeks[92] in set(marks["week"])
+    this, prev = app.event_context(ee, weeks)
+    assert this[92].startswith("Budget capacity") and prev[93] == this[92] and this[50] == "no changes"
+    assert app.nearby_events(ee, weeks[93]) == [f"{weeks[92].date()}: {ee.weekly.loc[weeks[92], 'text']}"]
+    assert app.nearby_events(ee, weeks[50]) == [] and app.nearby_events(ee, None) == []
+    results, table = app.run_level(entities, frames, "location", win, settings, app.METRICS)
+    chart = app.xmr_figure(results[(ids["Demoville00"], "conversions")], app.METRIC_BY_KEY["conversions"], "t",
+                           hover_context=(this, prev), context_label="changes", marks=marks)
+    spec = str(chart.to_dict())
+    assert "triangle-up" in spec and "'changes'" in spec and "input context" not in spec
+    ch, names = app.children_frames(mapped[mapped["location_id"] == ids["Demoville00"]], weeks)
+    assert len(ch) == 2
+    total = sum(f.fillna(0.0) for f in ch.values())
+    assert np.allclose(total["cost"].values, frames[ids["Demoville00"]]["cost"].fillna(0.0).values)
+    log = app._changes_table(ee, win.baseline_start)
+    assert list(log.columns) == ["week", "campaign", "change", "counts"] and (log["counts"] == "✓").any()
+
+
+def test_drilldown_runs_headless_on_both_paths():
+    from streamlit.testing.v1 import AppTest
+    os.environ["XMR_DEMO"] = "1"
+    at = AppTest.from_file(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "paid_search_xmr.py"), default_timeout=600)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    text = " ".join(str(m.value) for m in at.markdown)
+    assert "What changed this week" in text and "What changed" in text and "Charts" in text
+    [r for r in at.radio if r.label == "Path"][0].set_value("Tactics")
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    camp = [s for s in at.selectbox if s.label == "Campaign"][0]
+    camp.select_index(1)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("Changes nearby" in str(c.value) or "What changed" in str(c.value) for c in list(at.markdown) + list(at.caption))

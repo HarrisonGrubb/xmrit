@@ -2,9 +2,12 @@
 
 Status as of 2026-11-30, after the first review. ✅ = decided by the owner; ⚠️ = still needs confirming.
 
-**2026-12-09: the third-pass redesign in `REDESIGN.md` supersedes the Priorities playbook and the input charts.** Step 1 of
-three is in (decomposition engine, tactic level, Overview and Explain tabs); the decisions below stay in force for the older
-tabs until step 3 removes them, and this file is rewritten then.
+**2026-12-09: the third-pass redesign in `REDESIGN.md` supersedes the Priorities playbook and the input charts.** Steps 1 and
+2 of three are in (decomposition engine, tactic level, Overview and Explain tabs; the change log with the moving-range rule,
+chart markers, and the Drill-down with Locations and Tactics paths down to campaign). The decisions below stay in force for the
+older tabs until step 3 removes them, and this file is rewritten then. One rule added in step 2: a launch event counts only
+when the campaign's first week with spend is after the first week of data, so campaigns already running at the start of the
+history are not reported as launched then.
 
 ## Decided
 - ✅ **Single file, no extra packages.** Everything lives in `paid_search_xmr.py` so it can be pasted into a Snowsight
