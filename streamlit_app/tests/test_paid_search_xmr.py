@@ -8,11 +8,24 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import paid_search_xmr as app  # noqa: E402
 
+APP_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "paid_search_xmr.py")
+
 
 def _weeks(n):
     return pd.date_range("2025-01-06", periods=n, freq="7D")
 
 
+def _demo_pipeline():
+    weekly, status = app.demo_weekly()
+    cmap = app.derive_location_map(weekly[["campaign_id", "campaign_name"]].drop_duplicates())
+    mapped = app.attach_mapping(weekly, cmap)
+    settings = app.Settings(exclusions=[], phase_starts=[])
+    weeks = app.complete_weeks(mapped, status["max_date"])
+    win = app.build_windows(weeks, settings, app.provisional_weeks(weeks, status["max_date"], 7))
+    return weekly, mapped, settings, weeks, win
+
+
+# ---------------------------------------------------------------- XmR core
 def test_limits_match_wheeler_constants():
     x = pd.Series([10, 12, 11, 13, 12, 11, 10, 12, 13, 11, 12, 11, 10, 12, 13, 12], index=_weeks(16), dtype=float)
     res = app.xmr(x, baseline=np.ones(16, dtype=bool))
@@ -55,16 +68,6 @@ def test_rules_handle_nan_and_constant_series():
     assert not res.df["signal"].any()
 
 
-def test_trend_chart_removes_most_steady_growth():
-    n = 60
-    rng = np.random.default_rng(1)
-    x = pd.Series(1000 * np.exp(0.01 * np.arange(n) + rng.normal(0, 0.02, n)), index=_weeks(n))
-    base = np.zeros(n, dtype=bool); base[:30] = True
-    res, flat = app.xmr_trend(x, base), app.xmr(x, base)
-    assert res.mode == "trend" and abs(res.slope_per_period - 0.01) < 0.003
-    assert flat.df["r2"].sum() > 0.5 * n and res.df["r2"].sum() < 0.25 * n
-
-
 def test_campaign_name_parser():
     p = app.parse_campaign_name("VEG_NBS_Tier2_ChandlerAZ_Beta-Broad")
     assert (p.program, p.location_key, p.variant, p.shared) == ("NBS", "chandleraz", "Beta-Broad", False)
@@ -82,36 +85,46 @@ def test_campaign_name_parser():
     assert sorted(m[m.campaign_id == "1"]["allocation_weight"]) == [0.5, 0.5]
 
 
+# ---------------------------------------------------------------- registry and pipeline
+def test_registry_is_the_funnel_only_and_budget_is_still_summed():
+    assert app.FUNNEL_KEYS == [m.key for m in app.METRICS] and len(app.METRICS) == 13
+    assert set(m.stage for m in app.METRICS) == {"impressions", "clicks", "conversions", "cost"}
+    assert app.FUNNEL_KEYS[:5] == ["eligible_impressions", "impression_share", "impressions", "budget_lost_is", "rank_lost_is"]
+    assert app.FUNNEL_KEYS[-4:] == ["spend", "cpm", "cpc", "cost_per_conv"]
+    for gone in ("budget", "pacing", "alpha_share", "broad_share", "exact_share", "top_is_rate"):
+        assert gone not in app.METRIC_BY_KEY
+    assert not hasattr(app.METRICS[0], "role")
+    assert "budget" in app.ADDITIVE_COLUMNS and "top_impressions" not in app.RAW_COLUMNS   # budget feeds the change log only
+    assert not hasattr(app, "PLAYBOOK") and not hasattr(app, "priorities") and not hasattr(app, "state_heatmap")
+    assert not hasattr(app, "xmr_trend") and not hasattr(app.Settings(), "trend_mode")
+    assert set(app.Settings().__dict__) == {"rules", "judge_weeks", "baseline_weeks", "baseline_end", "conversion_lag_days",
+                                            "maturity_weeks", "exclusions", "phase_starts", "min_baseline_points"}
+
+
 def test_pipeline_on_demo_data_finds_the_injected_events():
-    weekly, status = app.demo_weekly()
-    cmap = app.derive_location_map(weekly[["campaign_id", "campaign_name"]].drop_duplicates())
-    mapped = app.attach_mapping(weekly, cmap)
-    settings = app.Settings(exclusions=[], phase_starts=[])
-    weeks = app.complete_weeks(mapped, status["max_date"])
-    win = app.build_windows(weeks, settings, app.provisional_weeks(weeks, status["max_date"], 7))
+    weekly, mapped, settings, weeks, win = _demo_pipeline()
     agg, entities = app.aggregate(mapped, "location", weeks, win.judge_start, 52)
     frames = app.entity_frames(agg, weeks)
-    results, table = app.run_level(entities, frames, "location", win, settings, app.METRICS)
+    results, table = app.run_level(entities, frames, win, settings, app.METRICS)
+    assert set(table["metric_key"]) == set(app.FUNNEL_KEYS) and "stage" in table.columns and "role" not in table.columns
     demo = table[table["entity"].str.startswith("Demoville00")].set_index("metric_key")
     assert demo.loc["budget_lost_is", "state"] == "shift" and demo.loc["budget_lost_is", "direction"] == "up"
     assert demo.loc["conversions", "state"] in ("shift", "one_off")
-    assert app.METRIC_BY_KEY["budget_lost_is"].role == "output" and app.METRIC_BY_KEY["pacing"].role == "input"
-    prio = app.priorities(table, frames, weeks[-1])
-    top = prio[prio["entity"].str.startswith("Demoville00")].iloc[0]
-    assert top["pattern"] in ("budget_capped", "budget_cut_binding") and top["conversions_vs_expected"] < 0 and top["scope"] == "local"
+    assert demo.loc["spend", "state"] in ("shift", "one_off") and demo.loc["spend", "direction"] == "down"
     spring = frames[entities.loc[entities["entity_name"].str.startswith("Springfield01"), "entity_id"].iloc[0]]
-    assert spring["no_spend_campaigns"].max() >= 1          # the injected pause is visible as context
-    this_wk, prev_wk = app.context_text(app.input_context(results, demo["entity_id"].iloc[0], frames[demo["entity_id"].iloc[0]], weeks, app.METRICS), weeks)
-    assert "Spend ($) ▼" in this_wk[-1]          # levers appear in the context; outputs do not
+    assert spring["no_spend_campaigns"].max() >= 1          # the injected pause is counted
+    try:
+        app.aggregate(mapped, "program", weeks, win.judge_start, 52)
+        assert False, "program level should be gone"
+    except ValueError:
+        pass
     m = app.METRIC_BY_KEY["conversions"]
-    chart = app.xmr_figure(results[(demo["entity_id"].iloc[0], "conversions")], m, "t", hover_context=(this_wk, prev_wk), subtitle="s")
-    spec = chart.to_dict()                                   # renders without plotly; tooltip carries the context column
-    assert "input context" in str(spec)
-    grid = app.state_grid(table, app.INPUT_METRICS + app.OUTPUT_METRICS)
-    assert app.state_heatmap(grid, {}, "t").to_dict()
+    chart = app.xmr_figure(results[(demo["entity_id"].iloc[0], "conversions")], m, "t", hover_context=(["a"] * len(weeks), [""] * len(weeks)), subtitle="s")
+    spec = str(chart.to_dict())
+    assert "'changes'" in spec and "input context" not in spec and "trend" not in spec
 
 
-# ---------------------------------------------------------------- step 1: decomposition, tactic level, new tabs
+# ---------------------------------------------------------------- decomposition (step 1)
 def _sums(**kw):
     s = pd.Series({c: 0.0 for c in app.ADDITIVE_COLUMNS})
     s.update(pd.Series(kw, dtype=float))
@@ -183,15 +196,11 @@ def test_entity_contributions_add_up_for_volumes_and_rates():
 
 
 def test_tactic_level_sums_to_the_enterprise_and_keeps_shared_campaigns_whole():
-    weekly, status = app.demo_weekly()
-    cmap = app.derive_location_map(weekly[["campaign_id", "campaign_name"]].drop_duplicates())
-    mapped = app.attach_mapping(weekly, cmap)
-    weeks = app.complete_weeks(mapped, status["max_date"])
-    win = app.build_windows(weeks, app.Settings(exclusions=[], phase_starts=[]), app.provisional_weeks(weeks, status["max_date"], 7))
+    weekly, mapped, settings, weeks, win = _demo_pipeline()
     agg_t, ent_t = app.aggregate(mapped, "tactic", weeks, win.judge_start, 52)
     agg_e, _ = app.aggregate(mapped, "enterprise", weeks, win.judge_start, 52)
     assert set(agg_t["entity_id"]) == {"alpha", "broad"} and set(ent_t["entity_name"]) == {"Alpha", "Beta-Broad"}
-    for c in ("cost", "conversions", "eligible_impressions"):
+    for c in ("cost", "conversions", "eligible_impressions", "budget"):
         assert abs(agg_t[c].sum() - agg_e[agg_e["entity_id"] == "all"][c].sum()) < 1e-6
     one = weekly.iloc[[0]].copy()
     one["campaign_id"], one["campaign_name"], one["cost"] = "s1", "VEG_NBS_Tier3_DenverCO/DTC_Shared_Alpha", 100.0
@@ -203,16 +212,11 @@ def test_tactic_level_sums_to_the_enterprise_and_keeps_shared_campaigns_whole():
 
 
 def test_demo_decomposition_points_at_the_capped_location_and_its_lost_share():
-    weekly, status = app.demo_weekly()
-    cmap = app.derive_location_map(weekly[["campaign_id", "campaign_name"]].drop_duplicates())
-    mapped = app.attach_mapping(weekly, cmap)
-    settings = app.Settings(exclusions=[], phase_starts=[])
-    weeks = app.complete_weeks(mapped, status["max_date"])
-    win = app.build_windows(weeks, settings, app.provisional_weeks(weeks, status["max_date"], 7))
+    weekly, mapped, settings, weeks, win = _demo_pipeline()
     agg, entities = app.aggregate(mapped, "location", weeks, win.judge_start, 52)
     frames = app.entity_frames(agg, weeks)
     names = dict(zip(entities["entity_id"], entities["entity_name"]))
-    results, table = app.run_level(entities, frames, "location", win, settings, app.METRICS)
+    results, table = app.run_level(entities, frames, win, settings, app.METRICS)
     m = app.METRIC_BY_KEY["conversions"]
     t, total = app.entity_contributions(frames, names, m, win)
     demo_id = entities.loc[entities["entity_name"].str.startswith("Demoville00"), "entity_id"].iloc[0]
@@ -234,29 +238,7 @@ def test_demo_decomposition_points_at_the_capped_location_and_its_lost_share():
     assert len(t2) == len(t) and set(t2["state_text"]).issubset(set(app.STATE_LABEL.values()) | {"Ramping"} | {s + a for s in app.STATE_LABEL.values() for a in (" ▲", " ▼")})
 
 
-def test_app_runs_headless_on_demo_data():
-    from streamlit.testing.v1 import AppTest
-    os.environ["XMR_DEMO"] = "1"
-    at = AppTest.from_file(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "paid_search_xmr.py"), default_timeout=600)
-    at.run()
-    assert not at.exception, [e.value for e in at.exception]
-    labels = [t.label for t in at.tabs]
-    assert labels[:2] == ["Overview", "Explain"]
-    text = " ".join(str(m.value) for m in at.markdown)
-    assert "The funnel this window" in text and "Why it moved" in text and "Who moved it" in text
-
-
-# ---------------------------------------------------------------- step 2: change events, the moving-range rule, drill-down
-def _demo_pipeline():
-    weekly, status = app.demo_weekly()
-    cmap = app.derive_location_map(weekly[["campaign_id", "campaign_name"]].drop_duplicates())
-    mapped = app.attach_mapping(weekly, cmap)
-    settings = app.Settings(exclusions=[], phase_starts=[])
-    weeks = app.complete_weeks(mapped, status["max_date"])
-    win = app.build_windows(weeks, settings, app.provisional_weeks(weeks, status["max_date"], 7))
-    return weekly, mapped, settings, weeks, win
-
-
+# ---------------------------------------------------------------- change events and the moving-range rule (step 2)
 def test_events_from_daily_changes_and_the_weekly_fallback():
     ch = pd.DataFrame(dict(change_date=["2026-03-03", "2026-03-10", "2026-03-10"], campaign_id=["1", "1", "2"],
                            budget=[200.0, 200.0, 50.0], prev_budget=[150.0, 200.0, 50.0],
@@ -327,11 +309,11 @@ def test_entity_events_rollup_markers_and_children_on_demo():
     assert this[92].startswith("Budget capacity") and prev[93] == this[92] and this[50] == "no changes"
     assert app.nearby_events(ee, weeks[93]) == [f"{weeks[92].date()}: {ee.weekly.loc[weeks[92], 'text']}"]
     assert app.nearby_events(ee, weeks[50]) == [] and app.nearby_events(ee, None) == []
-    results, table = app.run_level(entities, frames, "location", win, settings, app.METRICS)
+    results, table = app.run_level(entities, frames, win, settings, app.METRICS)
     chart = app.xmr_figure(results[(ids["Demoville00"], "conversions")], app.METRIC_BY_KEY["conversions"], "t",
-                           hover_context=(this, prev), context_label="changes", marks=marks)
+                           hover_context=(this, prev), marks=marks)
     spec = str(chart.to_dict())
-    assert "triangle-up" in spec and "'changes'" in spec and "input context" not in spec
+    assert "triangle-up" in spec and "'changes'" in spec
     ch, names = app.children_frames(mapped[mapped["location_id"] == ids["Demoville00"]], weeks)
     assert len(ch) == 2
     total = sum(f.fillna(0.0) for f in ch.values())
@@ -340,10 +322,29 @@ def test_entity_events_rollup_markers_and_children_on_demo():
     assert list(log.columns) == ["week", "campaign", "change", "counts"] and (log["counts"] == "✓").any()
 
 
+# ---------------------------------------------------------------- the app, headless
+def test_app_runs_headless_with_four_tabs_and_a_trimmed_sidebar():
+    from streamlit.testing.v1 import AppTest
+    os.environ["XMR_DEMO"] = "1"
+    at = AppTest.from_file(APP_FILE, default_timeout=600)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert [t.label for t in at.tabs] == ["Overview", "Explain", "Drill-down", "Method & data"]
+    assert len(at.multiselect) == 0                                             # no programs, location or campaign filters
+    assert [r.label for r in at.radio] == ["Split by", "Path"]                  # no Level radio
+    assert [s.label for s in at.sidebar.slider] == ["Review window (complete weeks)", "Baseline length (weeks before the window)"]
+    assert sorted(t.label for t in at.sidebar.toggle) == ["Pin the baseline end date", "Sensitive rules (add Rules 3 and 4)"]
+    assert [n.label for n in at.sidebar.number_input] == ["Conversion maturity lag (days)", "Same-store maturity (weeks since first campaign)"]
+    text = " ".join(str(m.value) for m in at.markdown)
+    assert "The funnel this window" in text and "Why it moved" in text and "Who moved it" in text and "What changed this week" in text
+    assert "Priorities" not in text and "State grid" not in text and "playbook" not in text.lower()
+    assert "locations and" in " ".join(str(c.value) for c in at.caption)
+
+
 def test_drilldown_runs_headless_on_both_paths():
     from streamlit.testing.v1 import AppTest
     os.environ["XMR_DEMO"] = "1"
-    at = AppTest.from_file(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "paid_search_xmr.py"), default_timeout=600)
+    at = AppTest.from_file(APP_FILE, default_timeout=600)
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     text = " ".join(str(m.value) for m in at.markdown)
@@ -356,3 +357,7 @@ def test_drilldown_runs_headless_on_both_paths():
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     assert any("Changes nearby" in str(c.value) or "What changed" in str(c.value) for c in list(at.markdown) + list(at.caption))
+    [s for s in at.sidebar.toggle if s.label == "Sensitive rules (add Rules 3 and 4)"][0].set_value(True)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert "rules: 1+2+3+4" in " ".join(str(c.value) for c in at.caption)

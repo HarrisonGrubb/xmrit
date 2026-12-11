@@ -1,7 +1,7 @@
 # Redesign: paid search XmR, third pass
 
-Status: proposal from the December 2026 interview with the owner, to accept before the build. `DECISIONS.md` is updated
-when the build lands.
+Status: proposal from the December 2026 interview with the owner, accepted and built in the three steps listed at the end
+(2026-12-09 to 2026-12-11). `DECISIONS.md` records what landed; this file keeps the reasoning.
 
 ## Recommendation
 

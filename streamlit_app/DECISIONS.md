@@ -1,48 +1,59 @@
 # Decisions and trade-offs
 
-Status as of 2026-11-30, after the first review. ✅ = decided by the owner; ⚠️ = still needs confirming.
-
-**2026-12-09: the third-pass redesign in `REDESIGN.md` supersedes the Priorities playbook and the input charts.** Steps 1 and
-2 of three are in (decomposition engine, tactic level, Overview and Explain tabs; the change log with the moving-range rule,
-chart markers, and the Drill-down with Locations and Tactics paths down to campaign). The decisions below stay in force for the
-older tabs until step 3 removes them, and this file is rewritten then. One rule added in step 2: a launch event counts only
-when the campaign's first week with spend is after the first week of data, so campaigns already running at the start of the
-history are not reported as launched then.
+Status as of 2026-12-11, after the third-pass redesign (`REDESIGN.md`) landed in three steps. ✅ = decided by the owner;
+⚠️ = still needs confirming. The first two passes' playbook, input charts, state grid and filters are gone; the decisions
+that replaced them are below.
 
 ## Decided
 - ✅ **Single file, no extra packages.** Everything lives in `paid_search_xmr.py` so it can be pasted into a Snowsight
-  Streamlit app for the pilot. Charts moved from Plotly to Altair (a Streamlit dependency, so always present in Snowflake)
-  after the first paste failed on a missing `plotly` module. The file is organised in eight numbered sections; the math is
-  unit-tested through `tests/`.
-- ✅ **Flat limits by default.** On the real enterprise series the log-linear trend extrapolated past a growth plateau and
-  called 10 of 14 metrics "shifts"; flat limits report growth as a shift up, which is true, and the same-store entity does
-  the attribution. Trend adjustment is a sidebar toggle for enterprise and program scopes.
+  Streamlit app for the pilot. Charts are Altair (a Streamlit dependency, so always present in Snowflake) after the first
+  paste failed on a missing `plotly` module. The file is organised in numbered sections; the math is unit-tested through
+  `tests/`.
+- ✅ **Three questions, three tools** (2026-12-09 interview). "Is each output stable and what moved" is an XmR question.
+  "Why did it move" is arithmetic: a funnel identity and a sum over entities. "What did we do" is an event log. The
+  earlier app answered the second with a 13-rule playbook and the third by running XmR on spend and budgets, which is why
+  it read as generic. Each tool now does only its own job.
+- ✅ **Outputs only are charted: the funnel.** Thirteen metrics in four stages: demand (eligible impressions), impression
+  share, impressions, lost share to budget and to rank; CTR and clicks; conversion rate and conversions; spend, cost per
+  1,000 impressions, CPC and cost per conversion. Removed from the registry: budget capacity, pacing, the three allocation
+  shares and top-of-page rate. Allocation became the Tactics split; pacing is read as lost share to budget next to the
+  budget events; top-of-page rate was auction context the owner did not ask for. Budget capacity is still summed per
+  entity, but only for the change log's threshold.
+- ✅ **"Versus expected" means one thing.** Expected is the baseline window with known-cause weeks removed, scaled to the
+  review window's length; the same reference the central line uses. The chart judges stability on weekly values; the
+  decomposition attributes the gap on window totals so the identity holds exactly. They agree in direction and nearly in
+  size, and the Method tab says so.
+- ✅ **Stage attribution is log-mean (Divisia) decomposition**, exact with no residual: contribution of stage k equals
+  L(actual, expected) × ln(stage actual ÷ stage expected). Impression share splits additively into lost-to-budget and
+  lost-to-rank. A stage at zero in either window falls back to reporting the gap with no split.
+- ✅ **Entity attribution is sums for volumes and within + mix for rates.** New locations show as positive contributors
+  with a "Ramping" label and are never XmR-judged. A breadth line ("k of n entities signal, up/down") replaces the old
+  network-wide versus local logic.
+- ✅ **Inputs are a change log, not charts.** Events come from day-over-day differences in the daily feed (budget, status,
+  bidding strategy) plus two derived from spend: a launch, counted only when the campaign's first week with spend is after
+  the first week of data, and a no-spend week (zero after spend in the previous four weeks, unless a pause was reported).
+  Demo mode and a failed daily query fall back to the weekly grain and say so.
+- ✅ **A budget edit is meaningful by the moving-range rule.** The entity's weekly budget capacity gets a moving-range
+  chart over the baseline; a week-to-week change above the upper range limit (3.268 × the mean moving range), with a floor
+  of \$1 or 0.5%, counts. A flat history flags any real edit; a wobbly one filters small edits. Pauses, re-enables,
+  strategy switches, launches and no-spend weeks always count. Changes are markers under every chart with hover text, a
+  log per entity, and a "what changed this week" list on Overview.
+- ✅ **Causality is alignment, not a model.** For each output signal the drill-down lists the changes in the signal's
+  start week and the two weeks before. No holdouts, no experiments, no attribution weights.
+- ✅ **Two drill paths, campaign as the floor.** Enterprise → Location → Campaign (a shared campaign counts half for each
+  side, 50/50 until the mapping table says otherwise) and Enterprise → Tactic → Campaign (a shared campaign counts whole).
+  The program level is gone: with search campaigns only there was one program.
+- ✅ **No filters, no level switch.** The sidebar keeps the review window, baseline length, pin, conversion lag, known-cause
+  windows and phase starts, with Rules 3 and 4 and the maturity threshold under an advanced expander. Programs, level,
+  location and campaign filters, minimum spend, maximum entities and the trend toggle are gone; the Drill-down narrows.
+- ✅ **Flat limits only.** The log-linear trend option was removed with its toggle: on the real enterprise series it
+  extrapolated past a growth plateau and called most metrics shifts. Growth reads as a shift up, and the location and
+  tactic tables say where it came from.
 - ✅ **Outputs are Google's core platform conversions only:** `CONVERSIONS__GOOGLE_ADS`, conversion rate (÷ clicks) and
   cost per conversion. CTM relevant calls, 60-second calls and store visits are out of the registry for now.
 - ✅ **Baseline = the 26 complete weeks before an 8-week review window, moving forward weekly unless pinned.** A v2
   should read baseline decisions from a governed phase table instead of re-choosing them per session.
 - ✅ **Search campaigns only**, filtered in SQL. Performance Max and YouTube are not loaded.
-- ✅ **Paused campaigns are context.** A campaign with zero spend after spending in the previous four weeks is listed on the
-  Overview tab for the latest week and appears in the hover text of its location/program/enterprise entity ("No spend
-  (paused?) in k of n campaigns"). A NULL metric on an exported row is treated as zero, so the pause still registers as a
-  Rule 1 change on the entity's spend; the narration describes a recovered pause as "outside the expected range for k
-  weeks … since <date> back inside".
-
-- ✅ **Inputs are the levers only** (2026-11-30 review): spend, budget capacity, pacing (spend ÷ budget) and the allocation
-  of spend across Alpha / Beta-Broad / Beta-Exact. Everything else, including demand, is an output. The hover context on
-  output charts lists levers that moved plus demand as external context.
-- ✅ **Filters instead of switching.** Level still chooses the grain, but Locations and Campaigns filters apply to every
-  tab, so a hospital's campaigns can be examined without losing the rest of the app. Review window up to 26 weeks, baseline
-  up to 78.
-- ✅ **A Priorities tab** ranks entities with signals by conversions versus expected over the review window and matches the
-  pattern of chart states to a playbook, in causal order: paused, spend cut (binding or not), budget-capped, demand fell,
-  demand up but share down, auction harder, conversion rate down, efficiency down, scale-up working / not working,
-  efficiency up, allocation changed. Actions are outcome-aware (a spend cut with conversions held reads as an efficiency
-  gain; with conversions down it reads as "restore"). The headline is a hypothesis for the drill-down, not a verdict.
-- ✅ **Network-wide versus local.** A metric that moved the same way at half or more of the entities is called out once at
-  the top of Priorities ("Top-of-page rate ▲, 19 of 20") and each entity is diagnosed on its *local* moves first. On the
-  real data for mid-October 2026, nineteen of twenty locations moved together (top-of-page rate, CPC, lost IS to budget,
-  allocation toward Alpha); without this split every location repeated the same network story.
 
 ## Still to confirm
 - ⚠️ **Source precedence.** FEED (full daily refresh from 2026-06-01) wins; HISTORY (backfill from 2024-11-16) is used
@@ -55,17 +66,24 @@ history are not reported as launched then.
 - ⚠️ **Location mapping** is parsed from campaign names (all 612 campaigns parse; shared campaigns split 50/50). Known
   gaps for the mapping table: `DenverCO/DTC_Shared` vs the standalone `DTCCO`; `WashingtonDC_Georgetown/HStreet`
   prefixed heuristically.
+- ⚠️ **Eligible impressions is Google's estimate.** The share identity holds by construction, but a "demand" move can be
+  Google re-estimating. The Method tab says so.
+- ⚠️ **The nearby-changes window.** Two weeks before a signal's detected start. A known-cause window between a change and
+  the signal can push the detected start past that window, so the change is in the log and on the chart but not in the
+  short list under the chart. Widening the lookback across excluded weeks is a small follow-up.
 
-## Statistical choices (unchanged)
+## Statistical choices
 - Weekly grain, Monday weeks, complete weeks only; the latest complete week of conversion metrics is drawn hollow as
   provisional (Google restates conversions for days afterwards; the lag is a sidebar setting).
-- Rules 1 and 2 by default; Rules 3 and 4 are a toggle (with 14 metrics × 100 locations the zone rules would produce a
+- Rules 1 and 2 by default; Rules 3 and 4 are a toggle (with 13 metrics × 100 locations the zone rules would produce a
   few dozen false alarms a week).
 - Rates are ratios of weekly sums with a per-metric denominator floor; Laney p′ is the next step for low-click locations.
 - Ramping entities (younger than the maturity threshold) are labelled rather than charted as signals; cohort ramp charts
   are not built yet.
-- Hover context is context, not attribution.
+- A budget edited mid-week shows as a partial change that week and the rest the next. Acceptable at the weekly grain.
 
 ## Not yet built
-Governed phase/annotation table; cohort ramp charts for new locations; Laney p′; holiday calendar; a locations
-dimension (opening dates currently come from the earliest campaign start date).
+Google Ads change history in Snowflake (target CPA / ROAS values, keyword and negative edits, ad changes, Google's own
+automated bid moves); a governed phase/annotation table; cohort ramp charts for new locations; Laney p′; a holiday
+calendar; a locations dimension (opening dates currently come from the earliest campaign start date); click-to-drill on
+charts (Streamlit cannot, so rankings pre-fill selectboxes instead).

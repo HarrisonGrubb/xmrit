@@ -40,7 +40,10 @@ Both produce the same results because all data comes from a fixed random seed. Y
 
 ## Streamlit app: paid search XmR (Streamlit in Snowflake)
 
-`streamlit_app/` applies the notebook's methods to the Google paid search campaign tables: weekly XmR charts for inputs
-(spend, budget, demand, impression share, auction position, CPC) and outputs (conversions, relevant calls, store visits,
-unit economics), a state grid, plain-English narration, and hover context on output charts showing which inputs fired a
-rule that week. See `streamlit_app/README.md` to run or deploy it and `streamlit_app/DECISIONS.md` for the trade-offs.
+`streamlit_app/` applies the notebook's methods to the Google paid search campaign tables. Weekly XmR charts on the
+search funnel's outputs only (impressions with demand and share, clicks and CTR, conversions and conversion rate, spend
+and cost per impression, click and conversion); exact arithmetic for why a metric moved, by funnel stage and then by
+location or tactic; and a change log read from the daily feed (budget edits filtered by the moving-range rule, pauses,
+bid-strategy switches, launches) drawn onto the charts. Two drill paths, Locations and Tactics, down to campaign. See
+`streamlit_app/README.md` to run or deploy it, `streamlit_app/REDESIGN.md` for the design and `streamlit_app/DECISIONS.md`
+for the trade-offs.
