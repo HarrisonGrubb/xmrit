@@ -1,21 +1,25 @@
-"""Paid search XmR: what moved this week, and which inputs moved with it.
+"""Paid search XmR: what moved this week, why, and what was changed.
 
 Single-file Streamlit app for Streamlit in Snowflake. Paste the whole file into a new Streamlit app in
 Snowsight (Projects > Streamlit > + Streamlit App) and run; no extra packages are needed (charts use Altair,
 which ships with Streamlit). It also runs locally: ``streamlit run paid_search_xmr.py`` (with a Snowflake connection in secrets.toml) or
 ``XMR_DEMO=1 streamlit run paid_search_xmr.py`` for synthetic data.
 
-Method: XmR (individuals and moving range) process-behaviour charts at the weekly grain, as in
-``notebooks/xmr_business_metrics_colab.ipynb``. Limits are the central line +/- 2.66 x the average moving range;
-Wheeler's Rule 1 (point outside the limits) and Rule 2 (eight in a row on one side) are on by default.
+Method: XmR (individuals and moving range) process-behaviour charts at the weekly grain on the search funnel's outputs
+(impressions, clicks, conversions and the cost of each), as in ``notebooks/xmr_business_metrics_colab.ipynb``. Limits are
+the central line +/- 2.66 x the average moving range; Wheeler's Rule 1 (point outside the limits) and Rule 2 (eight in a
+row on one side) are on by default. Why a metric moved is exact arithmetic (funnel stages, then locations or tactics);
+what was done is a change log read from the daily feed. The design is in REDESIGN.md.
 
 Layout of this file
     1. configuration            tables, scope, known-cause windows, settings
     2. XmR core                 limits, detection rules, narration (pure functions)
-    3. metric registry          inputs and outputs, numerators and denominators
+    3. metric registry          the funnel: stages, numerators and denominators
     4. campaign -> location     name parser now, governed mapping table later
-    5. data                     SQL, demo data, calendar, scope aggregation
-    6. analysis                 review windows, run every chart, hover context
+    5. data                     SQL, demo data, calendar, scope aggregation, change events
+    6. analysis                 review windows, run every chart
+    6b. decomposition           funnel stage and entity contributions (pure functions)
+    6c. change events           per-entity roll-up, the moving-range rule for meaningful budget changes
     7. charts                   Altair renderings (no extra packages)
     8. UI                       main()
 """
@@ -68,13 +72,10 @@ DEFAULT_PHASE_STARTS: List[Tuple[date, str]] = [
 
 @dataclass
 class Settings:
-    programs: List[str] = field(default_factory=list)           # empty = all programs
     rules: Tuple[str, ...] = ("r1", "r2")
     judge_weeks: int = 8                                        # the review window (up to 26)
     baseline_weeks: int = 26                                    # weeks before the review window used for limits (up to 78)
-    min_weekly_spend: float = 0.0                               # hide entities averaging less than this in the review window
     baseline_end: Optional[date] = None                         # pin the baseline end; None = week before the review window
-    trend_mode: str = "off"                                     # off | on  (volume metrics at aggregate scopes only)
     conversion_lag_days: int = 7                                # points younger than this are provisional
     maturity_weeks: int = 52                                    # location age to count as "same-store"
     exclusions: List[Exclusion] = field(default_factory=lambda: list(DEFAULT_EXCLUSIONS))
@@ -142,8 +143,6 @@ class XmRResult:
     mr_bar: float
     sigma: float
     name: str = ""
-    mode: str = "flat"
-    slope_per_period: float = 0.0
     n_baseline: int = 0
     notes: List[str] = field(default_factory=list)
 
@@ -188,42 +187,7 @@ def xmr(values: pd.Series, baseline: np.ndarray, excluded: Optional[np.ndarray] 
     flags = detect_signals(xv - cl, sigma, rules, run_length)
     df = _assemble(x.index, xv, mr.values, cl, cl + XMR_X_CONST * mr_bar, cl - XMR_X_CONST * mr_bar, sigma, mr_bar,
                    bmask, flags, excluded, provisional)
-    return XmRResult(df, cl, mr_bar, sigma, name, "flat", 0.0, int(bmask.sum()))
-
-
-def xmr_trend(values: pd.Series, baseline: np.ndarray, excluded: Optional[np.ndarray] = None,
-              provisional: Optional[np.ndarray] = None, rules: Sequence[str] = ("r1", "r2"), run_length: int = 8,
-              name: str = "") -> XmRResult:
-    """Trending XmR (Wheeler's half-average method) on log(values); falls back to flat when not possible."""
-    x = values.astype(float)
-    n = len(x)
-    excluded = np.zeros(n, dtype=bool) if excluded is None else np.asarray(excluded, dtype=bool)
-    provisional = np.zeros(n, dtype=bool) if provisional is None else np.asarray(provisional, dtype=bool)
-    bmask = np.asarray(baseline, dtype=bool) & ~excluded & x.notna().values & (x.values > 0)
-    if bmask.sum() < 8 or (x.values[x.notna().values] <= 0).any():
-        res = xmr(values, baseline, excluded, provisional, rules, run_length, name)
-        res.notes.append("trend fit not possible (non-positive values or too few baseline points); flat limits used")
-        return res
-    pos = np.arange(n, dtype=float)
-    y = np.log(x.values)
-    bp, by = pos[bmask], y[bmask]
-    h = len(bp) // 2
-    a1, a2 = by[:h].mean(), by[h:].mean()
-    m1, m2 = bp[:h].mean(), bp[h:].mean()
-    slope = (a2 - a1) / (m2 - m1) if m2 != m1 else 0.0
-    cl_y = a1 + slope * (pos - m1)
-    resid = y - cl_y
-    mr_resid = pd.Series(resid).diff().abs().values
-    mr_in_base = bmask & np.roll(bmask, 1)
-    mr_in_base[0] = False
-    mr_bar = float(np.nanmean(mr_resid[mr_in_base]))
-    if not mr_bar > 1e-9:
-        mr_bar = np.nan
-    sigma = XMR_X_CONST * mr_bar / 3.0
-    flags = detect_signals(resid, sigma, rules, run_length)
-    df = _assemble(x.index, x.values, mr_resid, np.exp(cl_y), np.exp(cl_y + XMR_X_CONST * mr_bar),
-                   np.exp(cl_y - XMR_X_CONST * mr_bar), sigma, mr_bar, bmask, flags, excluded, provisional)
-    return XmRResult(df, float(df["cl"].iloc[-1]), mr_bar, sigma, name, "trend", float(slope), int(bmask.sum()))
+    return XmRResult(df, cl, mr_bar, sigma, name, int(bmask.sum()))
 
 
 @dataclass
@@ -379,24 +343,25 @@ def narrate(res: XmRResult, metric: str = "the metric", period: str = "week", ju
 # =====================================================================================================
 @dataclass(frozen=True)
 class Metric:
-    """One chartable metric. Rates are ratio-of-sums at whatever scope is charted, never averages of ratios.
+    """One charted funnel metric. Rates are ratio-of-sums at whatever scope is charted, never averages of ratios.
 
-    role     input (levers and upstream conditions) | output (what the spend buys)
+    stage    the funnel question the chart answers: impressions | clicks | conversions | cost
     kind     volume (additive) | rate
     min_den  weeks whose denominator is below this are blanked rather than charted (rates only)
     matures  Google restates conversions for days after a week closes; such metrics get a provisional last point
+    scale    multiplier on a rate (1,000 for cost per thousand impressions); cancels in every ratio
     """
     key: str
     label: str
-    role: str
+    stage: str
     kind: str
     numerator: str
     denominator: Optional[str] = None
     fmt: str = "{:,.0f}"
-    good: Optional[str] = None
     min_den: float = 0.0
     description: str = ""
     matures: bool = False
+    scale: float = 1.0
 
     def format(self, v) -> str:
         try:
@@ -407,47 +372,40 @@ class Metric:
             return str(v)
 
 
+# The four funnel questions, in order (REDESIGN.md). Only outputs are charted: the levers (budget capacity, pacing, allocation,
+# bids) are read as a change log instead. Order here is chart order in the Drill-down.
 METRICS: List[Metric] = [
-    # ---- inputs: the levers the team actually sets (decision 2026-11-30: budget, pacing, allocation)
-    Metric("spend", "Spend ($)", "input", "volume", "cost", None, "${:,.0f}", None, 0, "Weekly cost: what was actually spent."),
-    Metric("budget", "Budget capacity ($/wk)", "input", "volume", "budget", None, "${:,.0f}", None, 0,
-           "Sum of each day's campaign daily budget over the week: the ceiling you set."),
-    Metric("pacing", "Pacing (spend ÷ budget)", "input", "rate", "cost", "budget", "{:.0%}", None, 100,
-           "Spend as a share of budget capacity. Near or above 100% means the budget is binding; well below means underdelivery."),
-    Metric("alpha_share", "Alpha share of spend", "input", "rate", "cost_alpha", "cost", "{:.0%}", None, 100,
-           "Share of the entity's spend in Alpha campaigns."),
-    Metric("broad_share", "Beta-Broad share of spend", "input", "rate", "cost_broad", "cost", "{:.0%}", None, 100,
-           "Share of the entity's spend in Beta-Broad (and Beta) campaigns."),
-    Metric("exact_share", "Beta-Exact share of spend", "input", "rate", "cost_exact", "cost", "{:.0%}", None, 100,
-           "Share of the entity's spend in Beta-Exact campaigns."),
-    # ---- outputs: what the levers produce in the auction and the funnel
-    Metric("eligible_impressions", "Demand (eligible impressions)", "output", "volume", "eligible_impressions", None, "{:,.0f}", None, 0,
-           "Google's estimate of auctions you were eligible for: a proxy for local search demand. External; shown as context on other outputs."),
-    Metric("impressions", "Impressions", "output", "volume", "impressions", None, "{:,.0f}", None, 0, "Impressions served."),
-    Metric("impression_share", "Impression share", "output", "rate", "impressions", "eligible_impressions", "{:.1%}", "up", 2000,
+    # ---- 1. impressions: more or fewer? Explained by demand × impression share; share = 1 − lost to budget − lost to rank.
+    Metric("eligible_impressions", "Demand (eligible impressions)", "impressions", "volume", "eligible_impressions", None, "{:,.0f}", 0,
+           "Google's estimate of auctions you were eligible for: a proxy for local search demand. External, and an estimate."),
+    Metric("impression_share", "Impression share", "impressions", "rate", "impressions", "eligible_impressions", "{:.1%}", 2000,
            "Impressions / eligible impressions."),
-    Metric("budget_lost_is", "Lost IS (budget)", "output", "rate", "budget_lost_impressions", "eligible_impressions", "{:.1%}", "down", 2000,
+    Metric("impressions", "Impressions", "impressions", "volume", "impressions", None, "{:,.0f}", 0, "Impressions served."),
+    Metric("budget_lost_is", "Lost IS (budget)", "impressions", "rate", "budget_lost_impressions", "eligible_impressions", "{:.1%}", 2000,
            "Share of eligible impressions lost because the budget ran out. Up means the budget binds."),
-    Metric("rank_lost_is", "Lost IS (rank)", "output", "rate", "rank_lost_impressions", "eligible_impressions", "{:.1%}", "down", 2000,
+    Metric("rank_lost_is", "Lost IS (rank)", "impressions", "rate", "rank_lost_impressions", "eligible_impressions", "{:.1%}", 2000,
            "Share of eligible impressions lost to ad rank (bids, quality). Up means the auction got harder."),
-    Metric("top_is_rate", "Top-of-page rate", "output", "rate", "top_impressions", "impressions", "{:.1%}", "up", 500,
-           "Share of impressions shown above the organic results."),
-    Metric("clicks", "Clicks", "output", "volume", "clicks", None, "{:,.0f}", "up", 0, "Clicks."),
-    Metric("ctr", "CTR", "output", "rate", "clicks", "impressions", "{:.2%}", "up", 500, "Clicks / impressions."),
-    Metric("cpc", "CPC ($)", "output", "rate", "cost", "clicks", "${:,.2f}", "down", 50, "Cost / clicks."),
-    Metric("conversions", "Conversions (Google)", "output", "volume", "conversions", None, "{:,.0f}", "up", 0,
+    # ---- 2. clicks: are impressions converting into clicks?
+    Metric("ctr", "CTR", "clicks", "rate", "clicks", "impressions", "{:.2%}", 500, "Clicks / impressions."),
+    Metric("clicks", "Clicks", "clicks", "volume", "clicks", None, "{:,.0f}", 0, "Clicks."),
+    # ---- 3. conversions: are clicks converting?
+    Metric("conv_rate", "Conversion rate", "conversions", "rate", "conversions", "clicks", "{:.1%}", 50, "Conversions / clicks.", matures=True),
+    Metric("conversions", "Conversions (Google)", "conversions", "volume", "conversions", None, "{:,.0f}", 0,
            "Google Ads primary conversions (CONVERSIONS__GOOGLE_ADS).", matures=True),
-    Metric("conv_rate", "Conversion rate", "output", "rate", "conversions", "clicks", "{:.1%}", "up", 50,
-           "Conversions / clicks.", matures=True),
-    Metric("cost_per_conv", "Cost per conversion ($)", "output", "rate", "cost", "conversions", "${:,.2f}", "down", 10,
-           "Cost / conversions.", matures=True),
+    # ---- 4. cost: is any action costing more? Cost per conversion = CPM ÷ CTR ÷ conversion rate (the 1,000 cancels).
+    Metric("spend", "Spend ($)", "cost", "volume", "cost", None, "${:,.0f}", 0, "Weekly cost: what was actually spent."),
+    Metric("cpm", "Cost per 1,000 impressions ($)", "cost", "rate", "cost", "impressions", "${:,.2f}", 500,
+           "Cost / impressions × 1,000: the price of an impression in the auction. Base factor of CPC and cost per conversion.",
+           scale=1000.0),
+    Metric("cpc", "CPC ($)", "cost", "rate", "cost", "clicks", "${:,.2f}", 50, "Cost / clicks."),
+    Metric("cost_per_conv", "Cost per conversion ($)", "cost", "rate", "cost", "conversions", "${:,.2f}", 10, "Cost / conversions.", matures=True),
 ]
-CONTEXT_KEYS = [m.key for m in METRICS if m.role == "input"] + ["eligible_impressions"]   # what the output tooltips mention
 METRIC_BY_KEY: Dict[str, Metric] = {m.key: m for m in METRICS}
-INPUT_METRICS: List[Metric] = [m for m in METRICS if m.role == "input"]
-OUTPUT_METRICS: List[Metric] = [m for m in METRICS if m.role == "output"]
-ADDITIVE_COLUMNS: List[str] = sorted({m.numerator for m in METRICS} | {m.denominator for m in METRICS if m.denominator})
-VARIANT_COST = {"cost_alpha": "alpha", "cost_broad": "broad", "cost_exact": "exact"}
+FUNNEL_KEYS: List[str] = [m.key for m in METRICS]
+# Budget capacity is summed per entity like a metric column but never charted: the change log's moving-range rule reads it (6c).
+ADDITIVE_COLUMNS: List[str] = sorted({m.numerator for m in METRICS} | {m.denominator for m in METRICS if m.denominator} | {"budget"})
+TACTIC_LABEL = {"alpha": "Alpha", "broad": "Beta-Broad", "exact": "Beta-Exact", "other": "Other / unclassified"}
+TACTIC_LABEL = {"alpha": "Alpha", "broad": "Beta-Broad", "exact": "Beta-Exact", "other": "Other / unclassified"}
 
 
 # =====================================================================================================
@@ -461,7 +419,6 @@ _TIER_RE = re.compile(r"^(Tier\d+|20\d\d|YEAR)$", re.IGNORECASE)
 _VARIANT_TOKENS = {"alpha", "beta", "beta-broad", "beta-exact", "brand", "exact/phrase", "symptomssurgery", "vrc", "vvc", "vcs",
                    "nonskippable", "reach", "denovo", "old", "new", "combined", "shared", "newlaunch", "expansion", "rebrand", "template"}
 _VARIANT_VALUES = {"alpha", "beta-broad", "beta-exact", "beta", "brand", "exact/phrase", "vrc", "vvc", "vcs"}
-PROGRAM_LABEL = {"NBS": "Search (non-brand)", "PM": "Performance Max", "PYT": "YouTube (new launch)", "YT": "YouTube (brand)", "OTHER": "Other"}
 
 
 @dataclass
@@ -536,7 +493,6 @@ RAW_COLUMNS = {
     "eligible_impressions": "TOTAL_ELIGIBLE_IMPRESSIONS__ESTIMATED__GOOGLE_ADS",
     "budget_lost_impressions": "TOTAL_BUDGET_LOST_IMPRESSIONS__ESTIMATED__GOOGLE_ADS",
     "rank_lost_impressions": "TOTAL_RANK_LOST_IMPRESSIONS__ESTIMATED__GOOGLE_ADS",
-    "top_impressions": "TOTAL_TOP_IMPRESSIONS__GOOGLE_ADS",
 }
 DIM_COLUMNS = ["DATE", "CAMPAIGN_ID__GOOGLE_ADS", "CAMPAIGN__GOOGLE_ADS", "CAMPAIGN_TYPE__GOOGLE_ADS",
                "CAMPAIGN_STATUS__GOOGLE_ADS", "BIDDING_STRATEGY_TYPE__GOOGLE_ADS", "START_DATE_CAMPAIGN__GOOGLE_ADS"]
@@ -573,6 +529,142 @@ def status_sql(feed_table: str = FEED_TABLE) -> str:
     return f"SELECT MAX(DATE) AS max_date, MIN(DATE) AS feed_start FROM {feed_table}"
 
 
+# ---- change events: what the three teams (and Google) did, from the daily feed
+EVENT_LABEL = {"budget": "Budget edit", "status": "Status change", "strategy": "Bid strategy change", "launch": "Launch",
+               "no_spend": "No spend (paused?)"}
+EVENT_COLUMNS = ["campaign_id", "date", "week_start", "kind", "old", "new", "text"]
+
+
+def changes_sql(history_table: str = HISTORY_TABLE, feed_table: str = FEED_TABLE, campaign_type: str = CAMPAIGN_TYPE) -> str:
+    """Days on which a campaign's daily budget, status or bidding strategy differs from the previous reported day.
+    Same source precedence as weekly_sql. Only the change days come back, so the result is small."""
+    pick = ("DATE, CAMPAIGN_ID__GOOGLE_ADS AS campaign_id, MAX(CAMPAIGN_DAILY_BUDGET__GOOGLE_ADS) AS budget, "
+            "MAX(CAMPAIGN_STATUS__GOOGLE_ADS) AS status, MAX(BIDDING_STRATEGY_TYPE__GOOGLE_ADS) AS strategy")
+    return f"""
+WITH src AS (
+    SELECT {pick} FROM {history_table}
+    WHERE DATE < (SELECT MIN(DATE) FROM {feed_table}) AND CAMPAIGN_TYPE__GOOGLE_ADS = '{campaign_type}'
+    GROUP BY 1, 2
+    UNION ALL
+    SELECT {pick} FROM {feed_table}
+    WHERE CAMPAIGN_TYPE__GOOGLE_ADS = '{campaign_type}'
+    GROUP BY 1, 2
+), lagged AS (
+    SELECT src.*,
+           LAG(budget) OVER (PARTITION BY campaign_id ORDER BY DATE) AS prev_budget,
+           LAG(status) OVER (PARTITION BY campaign_id ORDER BY DATE) AS prev_status,
+           LAG(strategy) OVER (PARTITION BY campaign_id ORDER BY DATE) AS prev_strategy
+    FROM src
+)
+SELECT DATE AS change_date, campaign_id, budget, prev_budget, status, prev_status, strategy, prev_strategy
+FROM lagged
+WHERE prev_status IS NOT NULL
+  AND (COALESCE(budget, 0) <> COALESCE(prev_budget, 0) OR status <> prev_status
+       OR COALESCE(strategy, '') <> COALESCE(prev_strategy, ''))
+ORDER BY 1, 2
+"""
+
+
+def _week_of(d: pd.Series) -> pd.Series:
+    d = pd.to_datetime(d)
+    return (d - pd.to_timedelta(d.dt.weekday, unit="D")).dt.normalize()
+
+
+def _status_text(s0: str, s1: str) -> str:
+    if s1.upper() == "PAUSED":
+        return "paused"
+    if s0.upper() == "PAUSED" and s1.upper() == "ENABLED":
+        return "enabled again"
+    return f"status {s0} → {s1}"
+
+
+def events_from_changes(changes: pd.DataFrame) -> pd.DataFrame:
+    """Daily change rows (changes_sql) -> one event per campaign, day and kind: budget | status | strategy."""
+    if changes is None or changes.empty:
+        return pd.DataFrame(columns=EVENT_COLUMNS)
+    c = changes.copy()
+    c.columns = [x.lower() for x in c.columns]
+    c["campaign_id"] = c["campaign_id"].astype(str)
+    c["change_date"] = pd.to_datetime(c["change_date"])
+    rows = []
+    for r in c.itertuples(index=False):
+        b0 = float(r.prev_budget) if pd.notna(r.prev_budget) else 0.0
+        b1 = float(r.budget) if pd.notna(r.budget) else 0.0
+        if abs(b1 - b0) > 0.005:
+            rows.append(dict(campaign_id=r.campaign_id, date=r.change_date, kind="budget", old=b0, new=b1,
+                             text=f"daily budget ${b0:,.0f} → ${b1:,.0f}"))
+        s0, s1 = str(r.prev_status or ""), str(r.status or "")
+        if s0 != s1:
+            rows.append(dict(campaign_id=r.campaign_id, date=r.change_date, kind="status", old=s0, new=s1, text=_status_text(s0, s1)))
+        t0, t1 = str(r.prev_strategy or ""), str(r.strategy or "")
+        if t0 and t1 and t0 != t1:
+            rows.append(dict(campaign_id=r.campaign_id, date=r.change_date, kind="strategy", old=t0, new=t1, text=f"bid strategy {t0} → {t1}"))
+    if not rows:
+        return pd.DataFrame(columns=EVENT_COLUMNS)
+    out = pd.DataFrame(rows)
+    out["week_start"] = _week_of(out["date"])
+    return out[EVENT_COLUMNS]
+
+
+def events_from_weekly(weekly: pd.DataFrame, min_pct: float = 0.005) -> pd.DataFrame:
+    """Fallback at the weekly grain (demo data, or when the daily query is unavailable): a change in a campaign's average
+    daily budget, status or strategy between consecutive reported weeks, dated to the week it first appears."""
+    rows = []
+    w = weekly.sort_values(["campaign_id", "week_start"])
+    daily = (w["budget"] / w["days_in_week"].clip(lower=1)).values
+    for (cid, g), dvals in zip(w.groupby("campaign_id", sort=False), np.split(daily, np.cumsum(w.groupby("campaign_id", sort=False).size().values)[:-1])):
+        prev = None
+        for r, d1 in zip(g.itertuples(index=False), dvals):
+            if prev is not None:
+                d0 = prev[1]
+                if abs(d1 - d0) > max(0.005, min_pct * abs(d0)):
+                    rows.append(dict(campaign_id=cid, date=r.week_start, week_start=r.week_start, kind="budget", old=d0, new=d1,
+                                     text=f"daily budget ${d0:,.0f} → ${d1:,.0f}"))
+                s0, s1 = str(prev[0].campaign_status or ""), str(r.campaign_status or "")
+                if s0 != s1:
+                    rows.append(dict(campaign_id=cid, date=r.week_start, week_start=r.week_start, kind="status", old=s0, new=s1, text=_status_text(s0, s1)))
+                t0, t1 = str(prev[0].bidding_strategy or ""), str(r.bidding_strategy or "")
+                if t0 and t1 and t0 != t1:
+                    rows.append(dict(campaign_id=cid, date=r.week_start, week_start=r.week_start, kind="strategy", old=t0, new=t1,
+                                     text=f"bid strategy {t0} → {t1}"))
+            prev = (r, d1)
+    return pd.DataFrame(rows, columns=EVENT_COLUMNS)
+
+
+def derive_events(mapped: pd.DataFrame, change_events: pd.DataFrame) -> pd.DataFrame:
+    """Every campaign-level event: the reported changes plus two derived from spend, a launch (first week with spend, when
+    that week is after the first week of data) and a no-spend week (zero spend after spend in the previous four weeks, unless a pause was reported that week).
+    Adds the campaign name and ``always`` (True for everything but budget edits, which are judged per entity)."""
+    base = mapped.drop_duplicates(["campaign_id", "week_start"]).sort_values(["campaign_id", "week_start"])
+    rows = []
+    first = base[base["cost"] > 0].groupby("campaign_id")["week_start"].min()
+    data_start = base["week_start"].min()
+    for cid, w in first.items():
+        if w > data_start:                      # a campaign already spending in the first week of data was not launched then
+            rows.append(dict(campaign_id=cid, date=w, week_start=w, kind="launch", old="", new="", text="first week with spend"))
+    ce = change_events if change_events is not None and len(change_events) else pd.DataFrame(columns=EVENT_COLUMNS)
+    paused = set(zip(ce.loc[(ce["kind"] == "status") & (ce["new"].astype(str).str.upper() == "PAUSED"), "campaign_id"],
+                     pd.to_datetime(ce.loc[(ce["kind"] == "status") & (ce["new"].astype(str).str.upper() == "PAUSED"), "week_start"])))
+    ns = base[base["no_spend"]]
+    for cid, g in ns.groupby("campaign_id"):
+        weeks = sorted(g["week_start"])
+        prev = None
+        for w in weeks:
+            if (prev is None or (w - prev).days > 7) and (cid, w) not in paused:
+                rows.append(dict(campaign_id=cid, date=w, week_start=w, kind="no_spend", old="", new="",
+                                 text="no spend after spending in the previous four weeks"))
+            prev = w
+    derived = pd.DataFrame(rows, columns=EVENT_COLUMNS)
+    out = pd.concat([ce[EVENT_COLUMNS], derived], ignore_index=True)
+    out["date"] = pd.to_datetime(out["date"])
+    out["week_start"] = pd.to_datetime(out["week_start"])
+    out["campaign_id"] = out["campaign_id"].astype(str)
+    names = base.groupby("campaign_id")["campaign_name"].last()
+    out["campaign_name"] = out["campaign_id"].map(names).fillna(out["campaign_id"])
+    out["always"] = out["kind"] != "budget"
+    return out.sort_values(["week_start", "campaign_id", "kind"]).reset_index(drop=True)
+
+
 def _normalise(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df.columns = [c.lower() for c in df.columns]
@@ -596,8 +688,10 @@ def load_weekly_snowflake(session) -> Tuple[pd.DataFrame, Dict[str, object]]:
 
 def demo_weekly(seed: int = 7, n_locations: int = 36, weeks: int = 106) -> Tuple[pd.DataFrame, Dict[str, object]]:
     """Synthetic weekly x campaign frame in the SQL's shape, with known injected events: location 'Demoville00TX'
-    budget-capped from week 92 (spend held 20% below demand, lost-IS budget up, conversions down, demand unchanged);
-    'Springfield01CA' Alpha paused for 4 weeks from week 96; enterprise growth from openings."""
+    budget-capped from week 92 (budget cut, spend held 20% below demand, lost-IS budget up, conversions down, demand
+    unchanged); 'Springfield01CA' Alpha paused for 4 weeks from week 96; 'Riverton02FL' budget raised 30% from week 98
+    without binding (a lever moved, nothing happened); 'Oakridge04IL' budget raised 15% in the latest complete week (week
+    104); enterprise growth from openings. Budgets are otherwise flat."""
     rng = np.random.default_rng(seed)
     end = pd.Timestamp(date.today() - timedelta(days=date.today().weekday() + 1))
     week_starts = pd.date_range(end=end - pd.Timedelta(days=6), periods=weeks, freq="7D")
@@ -616,6 +710,8 @@ def demo_weekly(seed: int = 7, n_locations: int = 36, weeks: int = 106) -> Tuple
                 if age < 0:
                     continue
                 capped = loc.startswith("Demoville00") and w >= week_starts[92]
+                raised = loc.startswith("Riverton02") and w >= week_starts[98]
+                raised_now = loc.startswith("Oakridge04") and w >= week_starts[104]
                 paused = loc.startswith("Springfield01") and variant == "Alpha" and week_starts[96] <= w < week_starts[100]
                 uncapped = plateau * share * (1 - np.exp(-max(age, 0.5) / 8)) * rng.lognormal(0, 0.06)
                 spend = plateau * share * 0.80 * rng.lognormal(0, 0.04) if capped else uncapped   # the cap holds spend down
@@ -630,13 +726,13 @@ def demo_weekly(seed: int = 7, n_locations: int = 36, weeks: int = 106) -> Tuple
                 rank_lost = eligible * 0.25 * rng.lognormal(0, 0.05)
                 budget_lost = max(eligible - impressions - rank_lost, 0.0)
                 conv_rate = 0.25 * rng.lognormal(0, 0.08)
-                budget_cap = plateau * share * 0.85 if capped else uncapped * 1.15
+                budget_cap = plateau * share * (0.85 if capped else 1.15 * (1.3 if raised else 1.15 if raised_now else 1.0))
                 rows.append(dict(
                     week_start=w, campaign_id=cid, campaign_name=name, campaign_type="SEARCH", campaign_status="PAUSED" if paused else "ENABLED",
                     bidding_strategy="MAXIMIZE_CONVERSIONS", campaign_start_date=opened, days_in_week=7,
-                    cost=spend, budget=budget_cap if not paused else plateau * share * 1.15, impressions=impressions, clicks=clicks,
+                    cost=spend, budget=budget_cap, impressions=impressions, clicks=clicks,
                     conversions=clicks * conv_rate, eligible_impressions=eligible, budget_lost_impressions=budget_lost,
-                    rank_lost_impressions=rank_lost, top_impressions=impressions * 0.7))
+                    rank_lost_impressions=rank_lost))
     df = pd.DataFrame(rows)
     status = dict(max_date=(week_starts[-1] + pd.Timedelta(days=6)).date(), feed_start=week_starts[-26].date(), source="demo")
     return _normalise(df), status
@@ -666,8 +762,6 @@ def attach_mapping(weekly: pd.DataFrame, cmap: pd.DataFrame) -> pd.DataFrame:
     v = out["variant"].fillna("").str.lower()
     vclass = np.where(v == "alpha", "alpha", np.where(v.isin(["beta-broad", "beta"]), "broad", np.where(v == "beta-exact", "exact", "other")))
     out["variant_class"] = vclass
-    for col, cls in VARIANT_COST.items():
-        out[col] = np.where(vclass == cls, out["cost"], 0.0)
     out = out.sort_values(["campaign_id", "week_start"])
     prior = out.groupby("campaign_id")["cost"].transform(lambda s: s.shift(1).rolling(4, min_periods=1).max())
     out["no_spend"] = (out["cost"] <= 0) & (prior > 0)
@@ -679,7 +773,7 @@ def attach_mapping(weekly: pd.DataFrame, cmap: pd.DataFrame) -> pd.DataFrame:
 
 def aggregate(mapped: pd.DataFrame, level: str, weeks: pd.DatetimeIndex, judge_start: pd.Timestamp,
               maturity_weeks: int) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Sum additive columns by (entity, week) for one scope level: enterprise | program | location | campaign.
+    """Sum additive columns by (entity, week) for one scope level: enterprise | location | tactic | campaign.
     Returns (long frame, entity table with age and ramping flag)."""
     df = mapped[mapped["week_start"].isin(weeks)].copy()
     if level == "enterprise":
@@ -692,12 +786,13 @@ def aggregate(mapped: pd.DataFrame, level: str, weeks: pd.DatetimeIndex, judge_s
         names = {"all": "All locations", "same_store": f"Same-store (locations open ≥{maturity_weeks} wks)",
                  "new": f"New locations (<{maturity_weeks} wks)"}
         df["entity_name"] = df["entity_id"].map(names)
-    elif level == "program":
-        df["entity_id"] = df["program"]
-        df["entity_name"] = df["program"].map(lambda p: PROGRAM_LABEL.get(p, p))
     elif level == "location":
         df["entity_id"] = df["location_id"]
         df["entity_name"] = df["location_name"]
+    elif level == "tactic":
+        # a shared campaign's two halves carry the same variant, so summing them restores the whole campaign
+        df["entity_id"] = df["variant_class"]
+        df["entity_name"] = df["variant_class"].map(TACTIC_LABEL)
     elif level == "campaign":
         for c in ADDITIVE_COLUMNS:          # a campaign's own series must not be weight-split
             df[c] = df[c] / df["allocation_weight"]
@@ -725,13 +820,13 @@ def entity_frames(agg: pd.DataFrame, weeks: pd.DatetimeIndex) -> Dict[str, pd.Da
     return {ent: g.set_index("week_start")[cols].reindex(weeks).astype(float) for ent, g in agg.groupby("entity_id")}
 
 
-def series_from_frame(g: pd.DataFrame, numerator: str, denominator: Optional[str], min_den: float = 0.0) -> pd.Series:
+def series_from_frame(g: pd.DataFrame, numerator: str, denominator: Optional[str], min_den: float = 0.0, scale: float = 1.0) -> pd.Series:
     """Metric series for one entity frame (NaN where absent or below the denominator floor)."""
     num = g[numerator]
     if denominator is None:
         return num
     den = g[denominator]
-    return (num / den.where(den > 0)).where(den >= min_den)
+    return (num / den.where(den > 0) * scale).where(den >= min_den)
 
 
 # =====================================================================================================
@@ -740,7 +835,6 @@ def series_from_frame(g: pd.DataFrame, numerator: str, denominator: Optional[str
 STATE_ORDER = {"shift": 0, "one_off": 1, "ended": 2, "watch": 3, "ramping": 4, "noise": 5, "insufficient": 6}
 STATE_LABEL = {"shift": "Shift", "one_off": "One-off", "ended": "Ended run", "watch": "Watch", "ramping": "Ramping",
                "noise": "Noise", "insufficient": "n/a"}
-TREND_SCOPES = {"enterprise", "program"}
 
 
 @dataclass
@@ -784,17 +878,15 @@ def build_windows(weeks: pd.DatetimeIndex, settings: Settings, provisional: np.n
     return Windows(weeks, judge, baseline, excluded, provisional, judge_start, weeks[b_start_idx], weeks[b_end_idx], note)
 
 
-def run_chart(values: pd.Series, metric: Metric, level: str, win: Windows, settings: Settings, entity_name: str) -> Tuple[XmRResult, Narration]:
-    use_trend = metric.kind == "volume" and settings.trend_mode == "on" and level in TREND_SCOPES
+def run_chart(values: pd.Series, metric: Metric, win: Windows, settings: Settings, entity_name: str) -> Tuple[XmRResult, Narration]:
     prov = win.provisional if metric.matures else np.zeros(len(win.provisional), dtype=bool)
-    res = (xmr_trend if use_trend else xmr)(values, win.baseline, win.excluded, prov, settings.rules, 8, metric.label)
-    res.notes.append(f"limits from {win.baseline_start.date()} to {win.baseline_end.date()} "
-                     f"({res.n_baseline} points{', trend-adjusted' if res.mode == 'trend' else ''})")
+    res = xmr(values, win.baseline, win.excluded, prov, settings.rules, 8, metric.label)
+    res.notes.append(f"limits from {win.baseline_start.date()} to {win.baseline_end.date()} ({res.n_baseline} points)")
     nar = narrate(res, f"{metric.label} · {entity_name}", "week", win.judge, fmt=metric.format)
     return res, nar
 
 
-def run_level(entities: pd.DataFrame, frames: Dict[str, pd.DataFrame], level: str, win: Windows, settings: Settings,
+def run_level(entities: pd.DataFrame, frames: Dict[str, pd.DataFrame], win: Windows, settings: Settings,
               metrics: List[Metric]) -> Tuple[Dict[Tuple[str, str], XmRResult], pd.DataFrame]:
     """Every (entity, metric) chart plus a one-row-per-chart summary table, ranked by state then size of change."""
     results: Dict[Tuple[str, str], XmRResult] = {}
@@ -804,10 +896,10 @@ def run_level(entities: pd.DataFrame, frames: Dict[str, pd.DataFrame], level: st
         if g is None:
             continue
         for m in metrics:
-            vals = series_from_frame(g, m.numerator, m.denominator, m.min_den)
+            vals = series_from_frame(g, m.numerator, m.denominator, m.min_den, m.scale)
             if vals.notna().sum() < settings.min_baseline_points:
                 continue
-            res, nar = run_chart(vals, m, level, win, settings, ent.entity_name)
+            res, nar = run_chart(vals, m, win, settings, ent.entity_name)
             if ent.ramping and nar.state in ("shift", "one_off", "ended", "watch"):
                 nar = Narration("ramping", f"{ent.entity_name} is {int(ent.age_weeks)} weeks old: still ramping, so standard limits "
                                            f"do not apply (a cohort chart is the right tool). Not counted as a signal.",
@@ -818,19 +910,13 @@ def run_level(entities: pd.DataFrame, frames: Dict[str, pd.DataFrame], level: st
             latest = judged["x"].dropna()
             latest_val = float(latest.iloc[-1]) if len(latest) else np.nan
             latest_cl = float(judged["cl"].iloc[-1]) if len(judged) else np.nan
-            usable_j = judged[~np.isnan(judged["x"].values) & ~judged["excluded"].values]
-            delta_sum = float((usable_j["x"] - usable_j["cl"]).sum()) if m.kind == "volume" and len(usable_j) else np.nan
-            sig_j = judged["signal"].values
-            new_this_week = bool(len(sig_j) and sig_j[-1] and not sig_j[:-1].any())
             rows.append(dict(
-                entity_id=ent.entity_id, entity=ent.entity_name, metric_key=m.key, metric=m.label, role=m.role,
+                entity_id=ent.entity_id, entity=ent.entity_name, metric_key=m.key, metric=m.label, stage=m.stage,
                 state=nar.state, state_label=STATE_LABEL[nar.state], direction=nar.direction, magnitude_pct=nar.magnitude_pct,
                 since=nar.start.date() if nar.start is not None else None, periods=nar.periods, rules=nar.rules,
                 latest=latest_val, central_line=latest_cl, latest_vs_cl_pct=(latest_val - latest_cl) / latest_cl if latest_cl else np.nan,
-                signal_weeks=int(judged["signal"].sum()), provisional=nar.provisional,
-                low_volume=bool(m.kind == "volume" and np.isfinite(res.cl) and res.cl < 5), narration=nar.sentence,
-                ramping=bool(ent.ramping), age_weeks=int(ent.age_weeks), latest_fmt=m.format(latest_val), cl_fmt=m.format(latest_cl),
-                delta_sum=delta_sum, new_this_week=new_this_week))
+                signal_weeks=int(judged["signal"].sum()), provisional=nar.provisional, narration=nar.sentence,
+                ramping=bool(ent.ramping), age_weeks=int(ent.age_weeks), latest_fmt=m.format(latest_val), cl_fmt=m.format(latest_cl)))
     table = pd.DataFrame(rows)
     if len(table):
         table["_order"] = table["state"].map(STATE_ORDER)
@@ -839,204 +925,312 @@ def run_level(entities: pd.DataFrame, frames: Dict[str, pd.DataFrame], level: st
     return results, table
 
 
-def input_context(results: Dict[Tuple[str, str], XmRResult], entity_id: str, frame: pd.DataFrame,
-                  weeks: pd.DatetimeIndex, metrics: List[Metric]) -> Dict[pd.Timestamp, List[str]]:
-    """Per week: the input metrics that fired a rule for this entity, plus campaigns with no spend (pauses)."""
-    ctx: Dict[pd.Timestamp, List[str]] = {w: [] for w in weeks}
-    for m in metrics:
-        if m.key not in CONTEXT_KEYS:
-            continue
-        res = results.get((entity_id, m.key))
-        if res is None:
-            continue
-        d = res.df
-        for w, row in d[d["signal"]].iterrows():
-            rules = "+".join(r.upper() for r in ("r1", "r2", "r3", "r4") if row[r])
-            arrow = "▲" if row["x"] > row["cl"] else "▼"
-            pct = (row["x"] - row["cl"]) / row["cl"] if row["cl"] else 0
-            ctx[w].append(f"{m.label} {arrow} {pct:+.0%} ({rules})")
-    if frame is not None and "no_spend_campaigns" in frame:
-        for w, k, a in zip(frame.index, frame["no_spend_campaigns"].values, frame["active_campaigns"].values):
-            if k and k > 0:
-                ctx[w].append(f"No spend (paused?) in {int(k)} of {int(a)} campaigns")
-    return ctx
+# =====================================================================================================
+# 6b. DECOMPOSITION (pure functions): which stage, then which entities, account for a move
+# =====================================================================================================
+# A multiplicative tree says target = product of stage ** sign on window totals. Because every rate is a ratio of window
+# sums, the identity is exact for the review window and for the baseline window separately, so attribution needs no model.
+TREES: Dict[str, List[Tuple[str, int]]] = {
+    "impressions": [("eligible_impressions", 1), ("impression_share", 1)],
+    "clicks": [("eligible_impressions", 1), ("impression_share", 1), ("ctr", 1)],
+    "conversions": [("eligible_impressions", 1), ("impression_share", 1), ("ctr", 1), ("conv_rate", 1)],
+    "spend": [("eligible_impressions", 1), ("impression_share", 1), ("ctr", 1), ("cpc", 1)],
+    "cpc": [("cpm", 1), ("ctr", -1)],
+    "cost_per_conv": [("cpm", 1), ("ctr", -1), ("conv_rate", -1)],
+}
+# An additive tree says the change in the target is the signed sum of the changes in its parts, plus a residual.
+ADDITIVE_TREES: Dict[str, List[Tuple[str, int]]] = {
+    "impression_share": [("budget_lost_is", -1), ("rank_lost_is", -1)],
+}
 
 
-def context_text(ctx: Dict[pd.Timestamp, List[str]], weeks: pd.DatetimeIndex) -> Tuple[List[str], List[str]]:
-    """Tooltip text per week: (this week's input context, last week's entries not already listed this week)."""
-    this_out, prev_out = [], []
-    for i, w in enumerate(weeks):
-        this = ctx.get(w, [])
-        this_out.append(" · ".join(this) if this else "no input signals")
-        prev = []
-        if i > 0:
-            seen = {s.split(" ▲")[0].split(" ▼")[0] for s in this}
-            prev = [s for s in ctx.get(weeks[i - 1], []) if s.split(" ▲")[0].split(" ▼")[0] not in seen]
-        prev_out.append(" · ".join(prev) if prev else "")
-    return this_out, prev_out
+@dataclass
+class Part:
+    key: str
+    label: str
+    base: float           # value over the baseline window (volumes scaled to the review window length)
+    review: float         # value over the review window
+    contribution: float   # in the target's units; the parts sum to the target's gap
 
 
-def _conv_outcome(st: Dict[str, str]) -> str:
-    c = st.get("conversions")
-    return "conversions up" if c == "up" else "conversions down" if c == "down" else "conversions held"
+@dataclass
+class Decomposition:
+    key: str
+    label: str
+    base: float           # expected: the baseline value (volumes scaled to the review window length)
+    review: float         # actual over the review window
+    gap: float            # review - base
+    parts: List[Part]
+    kind: str             # "log" | "additive"
+    residual: float = 0.0
 
 
-PLAYBOOK = [
-    # (name, test(st, extra), headline, action(st)). st maps metric_key -> direction for shift/one-off states. First match wins,
-    # so the order is causal priority: a lever we moved, then demand, then the auction, then the funnel, then allocation.
-    ("paused", lambda st, x: x.get("no_spend_latest", 0) > 0 and st.get("spend") == "down",
-     "Campaign(s) paused: spend dropped to zero",
-     lambda st: "Confirm the pause is intended; if not, re-enable. Expect conversions to recover with spend."),
-    ("budget_cut_binding", lambda st, x: st.get("spend") == "down" and st.get("budget_lost_is") == "up",
-     "Spend was cut and the budget now binds: losing impression share to budget",
-     lambda st: ("Restore the budget if the cut was not intended; " + _conv_outcome(st) + " so far.")),
-    ("lever_cut", lambda st, x: st.get("spend") == "down",
-     "Spend was cut",
-     lambda st: ("Conversions held: an efficiency gain; consider moving the freed budget to a budget-capped location."
-                 if st.get("conversions") != "down" else
-                 "Conversions fell with it: restore the budget if the cut was not intended.")),
-    ("budget_capped", lambda st, x: st.get("budget_lost_is") == "up" and st.get("eligible_impressions") != "down",
-     "Budget is binding: losing impression share to budget while demand holds or grows",
-     lambda st: "Raise daily budgets, or move budget from the lower-converting variant; " + _conv_outcome(st) + " so far."),
-    ("demand_down", lambda st, x: st.get("eligible_impressions") == "down" and st.get("conversions") == "down",
-     "Demand fell: fewer eligible searches, conversions followed",
-     lambda st: "No account-side lever; check seasonality or local events before cutting budget."),
-    ("demand_up_unmet", lambda st, x: st.get("eligible_impressions") == "up" and st.get("impression_share") == "down",
-     "Demand rose but impression share fell: capacity is not keeping up",
-     lambda st: "Raise budgets or bids to capture the extra searches; " + _conv_outcome(st) + " so far."),
-    ("auction_harder", lambda st, x: st.get("rank_lost_is") == "up" or (st.get("cpc") == "up" and st.get("impression_share") == "down"),
-     "Auction got more expensive: rank-lost share or CPC up",
-     lambda st: "Review bids, quality score and search terms; consider shifting toward Beta-Exact. " + _conv_outcome(st).capitalize() + "."),
-    ("conv_rate_down", lambda st, x: st.get("conv_rate") == "down" and st.get("clicks") != "down",
-     "Clicks hold but conversions fall",
-     lambda st: "Check call handling, landing pages and conversion tracking before touching spend."),
-    ("efficiency_down", lambda st, x: st.get("cost_per_conv") == "up" and st.get("conversions") != "up",
-     "Paying more per conversion for the same or fewer conversions",
-     lambda st: "Review allocation across Alpha / Beta, search terms and negatives; consider trimming the weakest variant."),
-    ("scale_working", lambda st, x: st.get("spend") == "up" and st.get("conversions") == "up",
-     "Spend increase is converting",
-     lambda st: "Keep scaling while cost per conversion holds; set the next checkpoint."),
-    ("scale_not_working", lambda st, x: st.get("spend") == "up" and st.get("conversions") != "up",
-     "Spend increase is not converting yet",
-     lambda st: "Pull back to the previous level or reallocate; check where the extra spend went."),
-    ("efficiency_up", lambda st, x: st.get("conversions") == "up" and st.get("spend") != "up",
-     "More conversions for the same spend",
-     lambda st: "Consider raising budget while efficiency holds."),
-    ("allocation_changed", lambda st, x: any(st.get(k) for k in ("alpha_share", "broad_share", "exact_share")),
-     "Allocation across Alpha / Beta changed",
-     lambda st: "Confirm the reallocation was intended; " + _conv_outcome(st) + " so far."),
-]
+def window_masks(win: Windows) -> Tuple[np.ndarray, np.ndarray, float]:
+    """(baseline mask, review mask, scale) with known-cause weeks removed; scale turns a baseline sum into the expected
+    sum over the review window."""
+    base = win.baseline & ~win.excluded
+    review = win.judge & ~win.excluded
+    return base, review, float(review.sum()) / max(1, int(base.sum()))
 
 
-def network_moves(table: pd.DataFrame, min_share: float = 0.5, min_entities: int = 3) -> pd.DataFrame:
-    """Metrics that moved the same way at most entities in the review window: one decision, not one per entity.
-    Returns metric_key, metric, direction, n_moved, n_entities, share."""
-    if table.empty:
-        return pd.DataFrame(columns=["metric_key", "metric", "direction", "n_moved", "n_entities", "share"])
-    base = table[~table["ramping"]]
-    n_ent = base["entity_id"].nunique()
-    sig = base[base["state"].isin(("shift", "one_off")) & base["direction"].ne("")]
-    rows = []
-    for (mk, mlabel, direction), g in sig.groupby(["metric_key", "metric", "direction"]):
-        n = g["entity_id"].nunique()
-        if n_ent >= min_entities and n / n_ent >= min_share:
-            rows.append(dict(metric_key=mk, metric=mlabel, direction=direction, n_moved=n, n_entities=n_ent, share=n / n_ent))
-    return pd.DataFrame(rows).sort_values("share", ascending=False) if rows else pd.DataFrame(columns=["metric_key", "metric", "direction", "n_moved", "n_entities", "share"])
+def window_sums(frame: pd.DataFrame, mask: np.ndarray) -> pd.Series:
+    """Sum of the additive columns over the masked weeks. Absent weeks count as zero so that sums add across entities."""
+    return frame.loc[mask, ADDITIVE_COLUMNS].fillna(0.0).sum()
 
 
-def diagnose(entity_rows: pd.DataFrame, no_spend_latest: int = 0, network: Optional[pd.DataFrame] = None) -> Tuple[str, str, str, str]:
-    """Map an entity's chart states to a playbook line. Local moves (not shared with most entities) are tried first.
-    Returns (pattern, headline, action, scope) with scope in {local, network-wide, mixed, none}."""
-    moves = {r.metric_key: r.direction for r in entity_rows.itertuples() if r.state in ("shift", "one_off") and r.direction}
-    net = set()
-    if network is not None and len(network):
-        net = {(r.metric_key, r.direction) for r in network.itertuples()}
-    local = {k: v for k, v in moves.items() if (k, v) not in net}
-    extra = {"no_spend_latest": no_spend_latest}
+def metric_from_sums(sums: pd.Series, m: Metric, scale: float = 1.0) -> float:
+    """A metric on window totals: a volume is its sum times ``scale``; a rate is the ratio of sums (scale cancels)."""
+    if m.denominator is None:
+        return float(sums[m.numerator]) * scale
+    den = float(sums[m.denominator])
+    return float(sums[m.numerator]) / den * m.scale if den > 0 else np.nan
 
-    def run(st):
-        for name, test, headline, action in PLAYBOOK:
-            try:
-                if test(st, extra):
-                    return name, headline, action(st)
-            except Exception:
-                continue
+
+def log_mean(a: float, b: float) -> float:
+    """Logarithmic mean L(a, b) = (a - b) / (ln a - ln b); equals a when a == b. Positive inputs only."""
+    if not (a > 0 and b > 0):
+        return np.nan
+    return a if abs(a - b) < 1e-12 * max(a, b) else (a - b) / (np.log(a) - np.log(b))
+
+
+def stage_decomposition(sums_base: pd.Series, sums_review: pd.Series, target: str, scale: float) -> Optional[Decomposition]:
+    """How much of the target's gap (actual minus expected) each stage accounts for.
+
+    Multiplicative trees use the log-mean Divisia form: contribution_k = sign_k * L(actual, expected) * ln(stage_k actual /
+    stage_k expected). The contributions sum exactly to the gap. Returns None when the target or a stage is zero or
+    missing at either end (no finite log); the caller then reports the gap without a stage split. Additive trees take
+    signed differences and carry the remainder as ``residual``.
+    """
+    m = METRIC_BY_KEY[target]
+    t0, t1 = metric_from_sums(sums_base, m, scale), metric_from_sums(sums_review, m)
+    if not (np.isfinite(t0) and np.isfinite(t1)):
         return None
+    if target in TREES:
+        if t0 <= 0 or t1 <= 0:
+            return None
+        L = log_mean(t1, t0)
+        parts: List[Part] = []
+        for key, sign in TREES[target]:
+            pm = METRIC_BY_KEY[key]
+            v0, v1 = metric_from_sums(sums_base, pm, scale), metric_from_sums(sums_review, pm)
+            if not (np.isfinite(v0) and np.isfinite(v1)) or v0 <= 0 or v1 <= 0:
+                return None
+            parts.append(Part(key, pm.label, v0, v1, sign * L * float(np.log(v1 / v0))))
+        return Decomposition(target, m.label, t0, t1, t1 - t0, parts, "log")
+    if target in ADDITIVE_TREES:
+        parts = []
+        for key, sign in ADDITIVE_TREES[target]:
+            pm = METRIC_BY_KEY[key]
+            v0, v1 = metric_from_sums(sums_base, pm, scale), metric_from_sums(sums_review, pm)
+            if not (np.isfinite(v0) and np.isfinite(v1)):
+                return None
+            parts.append(Part(key, pm.label, v0, v1, sign * (v1 - v0)))
+        resid = (t1 - t0) - sum(p.contribution for p in parts)
+        return Decomposition(target, m.label, t0, t1, t1 - t0, parts, "additive", resid)
+    return None
 
-    hit = run(local) if local else None
-    if hit:
-        scope = "local" if len(local) == len(moves) else "mixed"
-        return hit[0], hit[1], hit[2], scope
-    hit = run(moves) if moves else None
-    if hit:
-        return hit[0], hit[1] + " (network-wide pattern)", hit[2], "network-wide"
-    if moves:
-        return "unclear", "Signals without a clear pattern", "Open the drill-down and read the input context on the output charts.", "local" if local else "network-wide"
-    return "none", "Nothing changed", "No action; routine variation.", "none"
 
+def entity_contributions(frames: Dict[str, pd.DataFrame], names: Dict[str, str], m: Metric, win: Windows) -> Tuple[pd.DataFrame, dict]:
+    """Split the enterprise gap in metric ``m`` across entities, exactly.
 
-def priorities(table: pd.DataFrame, frames: Dict[str, pd.DataFrame], latest_week: pd.Timestamp,
-               network: Optional[pd.DataFrame] = None) -> pd.DataFrame:
-    """One row per entity with a signal: diagnosis, scope, conversions and spend versus expected over the review window."""
-    if network is None:
-        network = network_moves(table)
-    net = {(r.metric_key, r.direction) for r in network.itertuples()} if len(network) else set()
+    Volumes add: contribution = review sum - baseline sum scaled to the review window length, and the enterprise gap is
+    the sum of the contributions. Rates do not add: the enterprise rate is sum(w_i * r_i) with w_i the entity's share of
+    the denominator, and its change splits into within = mean(w_i) * (r_i1 - r_i0), the entity's own rate moving, and
+    mix = (mean(r_i) - mean(r)) * (w_i1 - w_i0), the denominator shifting toward entities with a different rate. Within
+    and mix sum exactly to the enterprise change. An entity with no denominator in one window takes its rate from the
+    other window there, so its within term is zero.
+
+    Returns (one row per entity, sorted by absolute contribution; totals for the enterprise).
+    """
+    base_mask, rev_mask, scale = window_masks(win)
     rows = []
-    for ent_id, sub in table.groupby("entity_id"):
-        sig = sub[sub["state"].isin(("shift", "one_off", "ended"))]
-        g = frames.get(ent_id)
-        no_spend = 0
-        if g is not None and latest_week in g.index and not np.isnan(g.loc[latest_week, "no_spend_campaigns"]):
-            no_spend = int(g.loc[latest_week, "no_spend_campaigns"])
-        if sig.empty and no_spend == 0:
-            continue
-        pattern, headline, action, scope = diagnose(sub, no_spend, network)
-        conv = sub[sub["metric_key"] == "conversions"]
-        spend = sub[sub["metric_key"] == "spend"]
-        arrow = lambda d: "▲" if d == "up" else "▼" if d == "down" else "•"
-        local_moves = [f"{r.metric} {arrow(r.direction)}" for r in sig.itertuples() if (r.metric_key, r.direction) not in net]
-        n_net = sum(1 for r in sig.itertuples() if (r.metric_key, r.direction) in net)
-        rows.append(dict(
-            entity_id=ent_id, entity=sub["entity"].iloc[0], pattern=pattern, scope=scope, headline=headline, action=action,
-            conversions_vs_expected=float(conv["delta_sum"].iloc[0]) if len(conv) else np.nan,
-            spend_vs_expected=float(spend["delta_sum"].iloc[0]) if len(spend) else np.nan,
-            new_this_week=bool(sig["new_this_week"].any()) if len(sig) else False,
-            signals=int(len(sig)), network_moves=n_net, ramping=bool(sub["ramping"].iloc[0]),
-            local_moves=", ".join(local_moves) + (f"  (+{no_spend} campaign(s) with no spend)" if no_spend else ""),
-            metrics_moving=", ".join(f"{r.metric} {arrow(r.direction)}" for r in sig.itertuples()),
-        ))
-    out = pd.DataFrame(rows)
-    if len(out):
-        out["_rank"] = out["conversions_vs_expected"].abs().fillna(0) + out["new_this_week"].astype(int) * 1e-6
-        out = out.sort_values(["ramping", "_rank"], ascending=[True, False]).drop(columns="_rank")
-    return out
+    for ent, g in frames.items():
+        s0, s1 = window_sums(g, base_mask), window_sums(g, rev_mask)
+        rows.append(dict(entity_id=ent, entity=names.get(ent, ent),
+                         num0=float(s0[m.numerator]) * scale, num1=float(s1[m.numerator]),
+                         den0=float(s0[m.denominator]) * scale if m.denominator else np.nan,
+                         den1=float(s1[m.denominator]) if m.denominator else np.nan))
+    t = pd.DataFrame(rows)
+    if t.empty:
+        return t, dict(base=np.nan, review=np.nan, gap=np.nan, scale=scale, kind="volume" if m.denominator is None else "rate")
+    if m.denominator is None:
+        t["base"], t["review"] = t["num0"], t["num1"]
+        t["contribution"] = t["review"] - t["base"]
+        t["within"], t["mix"] = t["contribution"], 0.0
+        t["weight_base"] = t["weight_review"] = np.nan
+        total = dict(base=float(t["base"].sum()), review=float(t["review"].sum()), gap=float(t["contribution"].sum()),
+                     scale=scale, kind="volume")
+    else:
+        D0, D1 = float(t["den0"].sum()), float(t["den1"].sum())
+        R0 = float(t["num0"].sum()) / D0 * m.scale if D0 > 0 else np.nan
+        R1 = float(t["num1"].sum()) / D1 * m.scale if D1 > 0 else np.nan
+        den0, den1 = t["den0"].values, t["den1"].values
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r0 = np.where(den0 > 0, t["num0"].values / np.where(den0 > 0, den0, 1.0) * m.scale, np.nan)
+            r1 = np.where(den1 > 0, t["num1"].values / np.where(den1 > 0, den1, 1.0) * m.scale, np.nan)
+        r0 = np.where(np.isnan(r0), r1, r0)
+        r1 = np.where(np.isnan(r1), r0, r1)
+        w0 = den0 / D0 if D0 > 0 else np.zeros(len(t))
+        w1 = den1 / D1 if D1 > 0 else np.zeros(len(t))
+        rbar = (R0 + R1) / 2 if np.isfinite(R0) and np.isfinite(R1) else np.nan
+        t["base"], t["review"] = r0, r1
+        t["weight_base"], t["weight_review"] = w0, w1
+        t["within"] = (w0 + w1) / 2 * (r1 - r0)
+        t["mix"] = ((r0 + r1) / 2 - rbar) * (w1 - w0)
+        t["within"] = t["within"].fillna(0.0)
+        t["mix"] = t["mix"].fillna(0.0)
+        t["contribution"] = t["within"] + t["mix"]
+        total = dict(base=R0, review=R1, gap=R1 - R0 if np.isfinite(R0) and np.isfinite(R1) else np.nan, scale=scale, kind="rate")
+    t = t.sort_values("contribution", key=lambda s: s.abs(), ascending=False).reset_index(drop=True)
+    return t, total
 
 
-def state_grid(table: pd.DataFrame, metrics: List[Metric]) -> pd.DataFrame:
-    if table.empty:
-        return pd.DataFrame()
-    g = table.pivot_table(index="entity", columns="metric", values="state", aggfunc="first")
-    return g[[m.label for m in metrics if m.label in g.columns]]
+def signed(m: Metric, v: float) -> str:
+    """Format a signed change in the metric's units ("+$1,234", "-0.3 pts" for rates shown as percentages)."""
+    if v is None or not np.isfinite(v):
+        return "–"
+    sign = "+" if v >= 0 else "-"
+    f = m.fmt
+    if f.endswith("%}"):
+        decimals = int(re.search(r"\.(\d)%", f).group(1)) if re.search(r"\.(\d)%", f) else 0
+        body = f"{abs(v) * 100:.{decimals}f} pts"
+    else:
+        body = f.replace("$", "").format(abs(v))
+    if not re.search(r"[1-9]", body):            # rounds to zero: no sign
+        sign = ""
+    return f"{sign}${body}" if f.startswith("$") else f"{sign}{body}"
 
 
-def paused_campaigns(mapped: pd.DataFrame, week: pd.Timestamp) -> pd.DataFrame:
-    """Campaigns with no spend in ``week`` that spent in the previous 4 weeks, with their last spend week."""
-    w = mapped[(mapped["week_start"] == week) & mapped["no_spend"]][["campaign_id", "campaign_name", "location_name", "campaign_status"]]
-    if w.empty:
-        return w
-    last = mapped[(mapped["cost"] > 0) & (mapped["week_start"] < week)].groupby("campaign_id")["week_start"].max().rename("last_spend_week")
-    return w.drop_duplicates("campaign_id").merge(last, on="campaign_id", how="left").sort_values("location_name")
+def breadth(table: pd.DataFrame, metric_key: str) -> str:
+    """How many entities show a signal in this metric, and which way: the one-line replacement for the old
+    network-wide check. A move shared by most entities is one decision, not one per entity."""
+    sub = table[(table["metric_key"] == metric_key) & ~table["ramping"]]
+    n = int(sub["entity_id"].nunique())
+    sig = sub[sub["state"].isin(("shift", "one_off"))]
+    up, down = int((sig["direction"] == "up").sum()), int((sig["direction"] == "down").sum())
+    if n == 0:
+        return "no entities judged"
+    return f"{len(sig)} of {n} entities signal in this metric ({up} up, {down} down); the rest are routine variation"
+
+
+# =====================================================================================================
+# 6c. CHANGE EVENTS per entity (pure functions)
+# =====================================================================================================
+
+# ---- change events per entity, with the moving-range rule for what counts as a meaningful budget change
+@dataclass
+class EntityEvents:
+    weekly: pd.DataFrame      # one row per week: budget, delta, pct, meaningful, n_edits, n_other, text
+    events: pd.DataFrame      # the campaign events inside the entity, with a ``meaningful`` column
+    url: float                # the upper range limit on weekly budget capacity used as the threshold
+
+
+def budget_change_rule(budget: pd.Series, win: Windows, floor_abs: float = 1.0, floor_pct: float = 0.005) -> Tuple[pd.Series, pd.Series, float]:
+    """Week-over-week change in budget capacity and whether it is meaningful: larger than the upper range limit of the
+    entity's own moving-range chart over the baseline (3.268 × mean moving range), with a small floor. A flat history
+    has a mean moving range of zero, so any real edit flags; a wobbly history filters small edits."""
+    budget = budget.astype(float)
+    res = xmr(budget, win.baseline, win.excluded)
+    url = float(XMR_MR_CONST * res.mr_bar) if np.isfinite(res.mr_bar) else 0.0
+    delta = budget.diff()
+    thresh = np.maximum(url, np.maximum(floor_abs, floor_pct * budget.shift(1).abs()))
+    meaningful = (delta.abs() > thresh).fillna(False).astype(bool)
+    return delta, meaningful, url
+
+
+def short_campaign_name(name: str) -> str:
+    p = parse_campaign_name(name)
+    return f"{p.location_name or name} {p.variant}".strip()
+
+
+def entity_events(events: pd.DataFrame, campaign_ids, frame: Optional[pd.DataFrame], win: Windows, max_named: int = 3) -> EntityEvents:
+    """Roll the campaign events inside an entity up to one line per week. Budget edits count only when the entity's
+    budget capacity moved meaningfully that week (budget_change_rule); pauses, re-enables, strategy switches, launches
+    and no-spend weeks always count."""
+    ids = set(str(c) for c in campaign_ids)
+    ev = events[events["campaign_id"].isin(ids)].copy() if len(events) else events.copy()
+    weeks = win.weeks
+    budget = frame["budget"].reindex(weeks) if frame is not None and "budget" in frame else pd.Series(np.nan, index=weeks)
+    delta, meaningful, url = budget_change_rule(budget, win)
+    if len(ev):
+        ev["meaningful"] = np.where(ev["kind"] == "budget", ev["week_start"].map(meaningful).fillna(False).astype(bool), True)
+    else:
+        ev["meaningful"] = pd.Series(dtype=bool)
+    by_week = {w: g for w, g in ev.groupby("week_start")} if len(ev) else {}
+    prev_levels = budget.shift(1)
+    rows = []
+    for w in weeks:
+        g = by_week.get(w)
+        parts: List[str] = []
+        n_edits = int((g["kind"] == "budget").sum()) if g is not None else 0
+        n_other = int((g["kind"] != "budget").sum()) if g is not None else 0
+        prev_level = float(prev_levels.get(w, np.nan))
+        pct = float(delta.get(w)) / prev_level if prev_level and np.isfinite(prev_level) and prev_level > 0 else np.nan
+        if bool(meaningful.get(w, False)):
+            head = f"Budget capacity {'+' if delta[w] >= 0 else '-'}${abs(delta[w]):,.0f}/wk" + (f" ({pct:+.0%})" if np.isfinite(pct) else "")
+            if n_edits:
+                edits = g[g["kind"] == "budget"]
+                named = [f"{short_campaign_name(r.campaign_name)} ${float(r.old):,.0f}→${float(r.new):,.0f}/day" for r in edits.head(max_named).itertuples()]
+                head += ": " + " · ".join(named) + (f" (+{len(edits) - max_named} more)" if len(edits) > max_named else "")
+            parts.append(head)
+        if g is not None:
+            for kind in ("status", "strategy", "launch", "no_spend"):
+                sub = g[g["kind"] == kind]
+                for r in sub.head(max_named).itertuples():
+                    label = {"launch": "Launched", "no_spend": "No spend (paused?)"}.get(kind, str(r.text).capitalize())
+                    parts.append(f"{label}: {short_campaign_name(r.campaign_name)}")
+                if len(sub) > max_named:
+                    parts.append(f"(+{len(sub) - max_named} more {EVENT_LABEL[kind].lower()}s)")
+        rows.append(dict(week=w, budget=float(budget.get(w, np.nan)), delta=float(delta.get(w, np.nan)), pct=pct,
+                         meaningful=bool(meaningful.get(w, False)), n_edits=n_edits, n_other=n_other, text=" · ".join(parts)))
+    weekly = pd.DataFrame(rows).set_index("week")
+    return EntityEvents(weekly, ev, url)
+
+
+def event_context(ee: EntityEvents, weeks: pd.DatetimeIndex) -> Tuple[List[str], List[str]]:
+    """Tooltip text per week: (this week's changes, last week's)."""
+    txt = ee.weekly["text"].reindex(weeks).fillna("")
+    this = [t if t else "no changes" for t in txt]
+    prev = [""] + [txt.iloc[i - 1] for i in range(1, len(weeks))]
+    return this, prev
+
+
+def event_marks(ee: EntityEvents) -> pd.DataFrame:
+    """Weeks with at least one meaningful change, for the markers under a chart."""
+    m = ee.weekly[ee.weekly["text"] != ""]
+    return pd.DataFrame({"week": m.index, "changes": m["text"].values})
+
+
+def nearby_events(ee: EntityEvents, start: Optional[pd.Timestamp], lookback: int = 2) -> List[str]:
+    """Changes in the signal's start week and the ``lookback`` weeks before it: the reading rule for causality.
+    Alignment, not a model."""
+    if start is None:
+        return []
+    w = ee.weekly
+    idx = int(w.index.get_indexer([pd.Timestamp(start)])[0])
+    if idx < 0:
+        return []
+    return [f"{w.index[i].date()}: {w['text'].iloc[i]}" for i in range(max(0, idx - lookback), idx + 1) if w["text"].iloc[i]]
+
+
+def children_frames(rows: pd.DataFrame, weeks: pd.DatetimeIndex) -> Tuple[Dict[str, pd.DataFrame], Dict[str, str]]:
+    """Per-campaign frames inside one entity, keeping the allocation weights as they are in the entity, so the children
+    sum exactly to the parent: half of a shared campaign on the Locations path, the whole of it on the Tactics path."""
+    cols = ADDITIVE_COLUMNS + ["no_spend_campaigns", "active_campaigns"]
+    g = rows.groupby(["campaign_id", "week_start"], as_index=False).agg(
+        **{c: (c, "sum") for c in ADDITIVE_COLUMNS}, no_spend_campaigns=("no_spend", "sum"), active_campaigns=("had_spend", "sum"))
+    frames = {cid: sub.set_index("week_start")[cols].reindex(weeks).astype(float) for cid, sub in g.groupby("campaign_id")}
+    names = rows.groupby("campaign_id")["campaign_name"].last().to_dict()
+    return frames, names
 
 
 # =====================================================================================================
 # 7. CHARTS (Altair: ships with Streamlit, so nothing to install in Snowflake)
 # =====================================================================================================
 PAL = dict(series="#2a78d6", mr="#eb6834", cl="#0b0b0b", limit="#52514e", baseline="#cde2fb", excluded="#898781",
-           r1="#d03b3b", r2="#6250d6", r3="#fab219", r4="#ec835a")
+           r1="#d03b3b", r2="#6250d6", r3="#fab219", r4="#ec835a", mark="#8a6d00")
 RULE_LABEL = {"r1": "Rule 1: outside limits", "r2": "Rule 2: 8+ run", "r3": "Rule 3: 3 of 4 beyond 1σ", "r4": "Rule 4: 2 of 3 beyond 2σ"}
 RULE_SHAPE = {"r1": "cross", "r2": "square", "r3": "triangle-up", "r4": "diamond"}
-STATE_COLORS = {"shift": "#e07070", "one_off": "#f5b89a", "ended": "#fde7a8", "watch": "#fde7a8", "ramping": "#cde2fb",
-                "noise": "#dfe9d8", "insufficient": "#f1f0ec"}
 
 
 def _spans(mask: np.ndarray, weeks: pd.DatetimeIndex, kind: str) -> List[dict]:
@@ -1054,9 +1248,11 @@ def _spans(mask: np.ndarray, weeks: pd.DatetimeIndex, kind: str) -> List[dict]:
 
 
 def xmr_figure(res: XmRResult, metric: Metric, title: str, hover_context: Optional[Tuple[List[str], List[str]]] = None,
-               show_mr: bool = True, height: int = 300, subtitle: str = ""):
+               show_mr: bool = True, height: int = 300, subtitle: str = "", compact: bool = False,
+               marks: Optional[pd.DataFrame] = None):
     """Altair XmR chart: value line and points (hollow = provisional), central line, dashed limits, shaded baseline,
-    grey known-cause windows, one marker shape per rule, and a tooltip that carries the input context on output charts."""
+    grey known-cause windows, one marker shape per rule, a tooltip that carries ``hover_context`` (this week's changes,
+    last week's) and (``marks``: week, changes) triangles under the x-axis for weeks with changes."""
     d = res.df
     weeks = d.index
     fmt = metric.format
@@ -1071,10 +1267,12 @@ def xmr_figure(res: XmRResult, metric: Metric, title: str, hover_context: Option
     })
     tooltip = [alt.Tooltip("week of:N"), alt.Tooltip("value :N", title="value"), alt.Tooltip("expected:N"), alt.Tooltip("note:N")]
     if hover_context is not None:
-        df["input context"] = hover_context[0]
+        df["changes"] = hover_context[0]
         df["previous week"] = hover_context[1]
-        tooltip += [alt.Tooltip("input context:N"), alt.Tooltip("previous week:N")]
-    yfmt = ".0%" if metric.fmt.endswith("%}") else ("$,.0f" if metric.fmt.startswith("$") else ",.0f")
+        tooltip += [alt.Tooltip("changes:N"), alt.Tooltip("previous week:N")]
+    prec = re.search(r"\.(\d)[%f]", metric.fmt)
+    digits = prec.group(1) if prec else "0"
+    yfmt = f".{digits}%" if metric.fmt.endswith("%}") else (f"$,.{digits}f" if metric.fmt.startswith("$") else ",.0f")
     x = alt.X("week:T", title=None)
     base = alt.Chart(df)
     spans = pd.DataFrame(_spans(d["baseline"].values, weeks, "baseline") + _spans(d["excluded"].values, weeks, "excluded"))
@@ -1087,7 +1285,8 @@ def xmr_figure(res: XmRResult, metric: Metric, title: str, hover_context: Option
         base.mark_line(strokeDash=[5, 4], color=PAL["limit"], size=1).encode(x=x, y="unpl:Q"),
         base.mark_line(strokeDash=[5, 4], color=PAL["limit"], size=1).encode(x=x, y="lnpl:Q"),
         base.mark_line(color=PAL["cl"], size=1.3).encode(x=x, y="cl:Q"),
-        base.mark_line(color=PAL["series"], size=1.5).encode(x=x, y=alt.Y("value:Q", title=metric.label, axis=alt.Axis(format=yfmt))),
+        base.mark_line(color=PAL["series"], size=1.5).encode(
+            x=x, y=alt.Y("value:Q", title=None if compact else metric.label, axis=alt.Axis(format=yfmt), scale=alt.Scale(zero=False))),
         base.mark_point(size=42, filled=True, opacity=1, stroke=PAL["series"], strokeWidth=1.5).encode(
             x=x, y="value:Q", fill=alt.Fill("fill:N", scale=None), tooltip=tooltip),
     ]
@@ -1105,12 +1304,19 @@ def xmr_figure(res: XmRResult, metric: Metric, title: str, hover_context: Option
         layers.append(alt.Chart(sig).mark_point(size=120, filled=True, opacity=1, stroke="white", strokeWidth=1).encode(
             x=x, y="value:Q", tooltip=[alt.Tooltip("rule:N")] + tooltip,
             shape=alt.Shape("rule:N", scale=alt.Scale(domain=present, range=[RULE_SHAPE[r] for r in ("r1", "r2", "r3", "r4") if RULE_LABEL[r] in present]),
-                            legend=alt.Legend(title=None, orient="bottom")),
+                            legend=None if compact else alt.Legend(title=None, orient="bottom")),
             color=alt.Color("rule:N", scale=alt.Scale(domain=present, range=[PAL[r] for r in ("r1", "r2", "r3", "r4") if RULE_LABEL[r] in present]), legend=None)))
+    if marks is not None and len(marks):
+        mk = pd.DataFrame({"week": pd.to_datetime(marks["week"]), "changes": marks["changes"].values})
+        mk["week of"] = [w.strftime("%Y-%m-%d") for w in mk["week"]]
+        layers.append(alt.Chart(mk).mark_point(shape="triangle-up", size=70, filled=True, color=PAL["mark"], opacity=0.9).encode(
+            x=alt.X("week:T"), y=alt.value(height - 7), tooltip=[alt.Tooltip("week of:N"), alt.Tooltip("changes:N")]))
     title_kw = dict(anchor="start", fontSize=14)
     if subtitle:
         title_kw.update(subtitle=subtitle, subtitleFontSize=11, subtitleColor="#52514e")
-    top = alt.layer(*layers).properties(width="container", height=height, title=alt.TitleParams(title, **title_kw))
+    top = alt.layer(*layers).properties(width="container", height=height)
+    if title and not compact:
+        top = top.properties(title=alt.TitleParams(title, **title_kw))
     if not show_mr:
         return top
     mr_panel = alt.layer(
@@ -1122,30 +1328,33 @@ def xmr_figure(res: XmRResult, metric: Metric, title: str, hover_context: Option
     return alt.vconcat(top, mr_panel, spacing=4).resolve_scale(x="shared")
 
 
-def state_heatmap(grid: pd.DataFrame, narr: Dict[tuple, str], title: str):
-    """Entity x metric grid of states; hover shows the narration sentence."""
-    long = grid.reset_index().melt(id_vars="entity", var_name="metric", value_name="state")
-    long["state"] = long["state"].fillna("insufficient")
-    long["narration"] = [narr.get((e, m), "") for e, m in zip(long["entity"], long["metric"])]
-    long["state label"] = long["state"].map(STATE_LABEL)
-    order = list(STATE_COLORS)
-    chart = alt.Chart(long).mark_rect(stroke="white", strokeWidth=2).encode(
-        x=alt.X("metric:N", sort=list(grid.columns), title=None, axis=alt.Axis(orient="top", labelAngle=-35, labelLimit=160, labelOverlap=False)),
-        y=alt.Y("entity:N", sort=list(grid.index), title=None, axis=alt.Axis(labelLimit=220, labelOverlap=False)),
-        color=alt.Color("state:N", scale=alt.Scale(domain=order, range=[STATE_COLORS[k] for k in order]),
-                        legend=alt.Legend(title=None, orient="bottom", labelExpr="{'shift':'Shift','one_off':'One-off','ended':'Ended run','watch':'Watch','ramping':'Ramping','noise':'Noise','insufficient':'n/a'}[datum.label]")),
-        tooltip=[alt.Tooltip("entity:N"), alt.Tooltip("metric:N"), alt.Tooltip("state label:N", title="state"), alt.Tooltip("narration:N")],
-    ).properties(width="container", height=max(220, 24 * len(grid.index) + 60),
-                 title=alt.TitleParams(title, anchor="start", fontSize=14))
-    return chart
+def contribution_chart(dec: Decomposition, m: Metric, title: str, height: int = 200):
+    """Horizontal bars: one per stage (or part) and one for the gap they sum to. Green pulls the target up, red down."""
+    rows = [dict(part=p.label, value=p.contribution, kind="up" if p.contribution >= 0 else "down", order=i,
+                 detail=f"{METRIC_BY_KEY[p.key].format(p.base)} → {METRIC_BY_KEY[p.key].format(p.review)}")
+            for i, p in enumerate(dec.parts)]
+    if dec.kind == "additive" and abs(dec.residual) > 1e-9 * max(1.0, abs(dec.gap)):
+        rows.append(dict(part="Other", value=dec.residual, kind="up" if dec.residual >= 0 else "down", order=len(rows), detail=""))
+    rows.append(dict(part=f"Gap in {dec.label}", value=dec.gap, kind="total", order=len(rows),
+                     detail=f"expected {m.format(dec.base)}, actual {m.format(dec.review)}"))
+    df = pd.DataFrame(rows)
+    df["label"] = [signed(m, v) for v in df["value"]]
+    lo, hi = min(0.0, float(df["value"].min())), max(0.0, float(df["value"].max()))
+    pad = 0.25 * max(hi - lo, 1e-9)
+    base = alt.Chart(df).encode(y=alt.Y("part:N", sort=list(df["part"]), title=None, axis=alt.Axis(labelLimit=220)))
+    bars = base.mark_bar().encode(
+        x=alt.X("value:Q", title=f"contribution to the gap ({m.label})", scale=alt.Scale(domain=[lo - pad, hi + pad], nice=False),
+                axis=alt.Axis(format=",.2~f" if m.denominator else ",.0f")),
+        color=alt.Color("kind:N", scale=alt.Scale(domain=["up", "down", "total"], range=["#3a9d5d", "#d03b3b", PAL["limit"]]), legend=None),
+        tooltip=[alt.Tooltip("part:N"), alt.Tooltip("label:N", title="contribution"), alt.Tooltip("detail:N", title="expected → actual")])
+    pos = base.transform_filter(alt.datum.value >= 0).mark_text(align="left", dx=4, fontSize=11).encode(x="value:Q", text="label:N")
+    neg = base.transform_filter(alt.datum.value < 0).mark_text(align="right", dx=-4, fontSize=11).encode(x="value:Q", text="label:N")
+    return (bars + pos + neg).properties(width="container", height=height, title=alt.TitleParams(title, anchor="start", fontSize=14))
 
 
 # =====================================================================================================
 # 8. UI
 # =====================================================================================================
-LEVELS = {"enterprise": "Enterprise (all / same-store / new)", "program": "Program", "location": "Location", "campaign": "Campaign"}
-
-
 def get_session():
     """Snowpark session: native in Streamlit in Snowflake, st.connection locally, else None (demo data)."""
     try:
@@ -1190,28 +1399,34 @@ def load_mapping(campaigns: pd.DataFrame, table: Optional[str]):
 
 
 @st.cache_data(show_spinner="Computing charts…")
-def compute(level: str, settings_key: str, scope_hash: int, max_entities: int, _scope: pd.DataFrame, _settings: Settings, _win: Windows):
-    agg, entities = aggregate(_scope, level, _win.weeks, _win.judge_start, _settings.maturity_weeks)
+def compute(level: str, settings_key: str, scope_hash: int, _scope: pd.DataFrame, _settings: Settings, _win: Windows):
+    """Charts for the entities with spend in the review window; frames and names for every entity, so that contributions
+    add up exactly to the enterprise gap even when a closed entity is not charted."""
+    agg, entities_all = aggregate(_scope, level, _win.weeks, _win.judge_start, _settings.maturity_weeks)
     alive = agg[agg["week_start"] >= _win.judge_start].groupby("entity_id")["cost"].sum()
-    keep = alive[(alive > 0) & (alive / max(1, int(_win.judge.sum())) >= _settings.min_weekly_spend)].index
-    entities = entities[entities["entity_id"].isin(keep)].sort_values("spend_total", ascending=False)
-    if level == "campaign" and max_entities:
-        entities = entities.head(max_entities)
-    frames = entity_frames(agg[agg["entity_id"].isin(entities["entity_id"])], _win.weeks)
-    results, table = run_level(entities, frames, level, _win, _settings, METRICS)
-    return entities, frames, results, table
+    entities = entities_all[entities_all["entity_id"].isin(alive[alive > 0].index)].sort_values("spend_total", ascending=False)
+    frames = entity_frames(agg, _win.weeks)
+    results, table = run_level(entities, frames, _win, _settings, METRICS)
+    names = dict(zip(entities_all["entity_id"], entities_all["entity_name"]))
+    return entities, frames, results, table, names
 
 
-def _plot(chart):
-    """st.altair_chart with the width argument this Streamlit version understands."""
+def _wide() -> dict:
+    """The container-width keyword this Streamlit version understands."""
     try:
         major, minor = (int(v) for v in st.__version__.split(".")[:2])
     except Exception:
         major, minor = 1, 0
-    if (major, minor) >= (1, 49):
-        st.altair_chart(chart, width="stretch")
-    else:
-        st.altair_chart(chart, use_container_width=True)
+    return {"width": "stretch"} if (major, minor) >= (1, 49) else {"use_container_width": True}
+
+
+def _plot(chart):
+    st.altair_chart(chart, **_wide())
+
+
+def _df(data, **kw):
+    kw.pop("use_container_width", None)
+    st.dataframe(data, **_wide(), **kw)
 
 
 def _md(text: str) -> str:
@@ -1219,12 +1434,109 @@ def _md(text: str) -> str:
     return str(text).replace("$", "\\$")
 
 
-def _metric_table(t: pd.DataFrame, role: str) -> pd.DataFrame:
-    cols = ["entity", "metric", "state_label", "direction", "since", "periods", "latest_fmt", "cl_fmt", "latest_vs_cl_pct", "rules", "provisional", "low_volume"]
-    tt = t[t["role"] == role][cols].rename(columns={"state_label": "state", "latest_fmt": "latest", "cl_fmt": "central line",
-                                                     "latest_vs_cl_pct": "latest vs CL (%)", "periods": "weeks", "low_volume": "low volume"}).copy()
-    tt["latest vs CL (%)"] = (tt["latest vs CL (%)"] * 100).round(1)
-    return tt
+STATE_BADGE = {"shift": "red", "one_off": "orange", "ended": "orange", "watch": "orange", "ramping": "blue", "noise": "green", "insufficient": "gray"}
+
+
+def badge(state: str, direction: str = "") -> str:
+    """Coloured state label for Streamlit markdown."""
+    arrow = {"up": " ▲", "down": " ▼"}.get(direction, "")
+    return f":{STATE_BADGE.get(state, 'gray')}[**{STATE_LABEL.get(state, state)}{arrow}**]"
+
+
+def _ent_row(table: pd.DataFrame, key: str, entity_id: str = "all"):
+    sub = table[(table["entity_id"] == entity_id) & (table["metric_key"] == key)] if len(table) else table
+    return sub.iloc[0] if len(sub) else None
+
+
+def _with_states(t: pd.DataFrame, table: pd.DataFrame, key: str) -> pd.DataFrame:
+    """Attach each entity's chart state for ``key`` (from a run_level table) to a contributions table."""
+    cols = ["entity_id", "state", "direction", "since", "ramping"]
+    st_ = table[table["metric_key"] == key][cols] if len(table) else pd.DataFrame(columns=cols)
+    out = t.merge(st_, on="entity_id", how="left")
+    out["state"] = out["state"].fillna("insufficient")
+    out["direction"] = out["direction"].fillna("")
+    out["ramping"] = out["ramping"].fillna(False).astype(bool)
+    arrow = out["direction"].map({"up": " ▲", "down": " ▼"}).fillna("")
+    out["state_text"] = np.where(out["ramping"], "Ramping", out["state"].map(STATE_LABEL).fillna("n/a") + arrow)
+    return out
+
+
+CARDS = [("impressions", "1 · Impressions: more or fewer?", ["eligible_impressions", "impression_share"]),
+         ("ctr", "2 · Clicks: are impressions converting?", ["clicks"]),
+         ("conv_rate", "3 · Conversions: are clicks converting?", ["conversions"]),
+         ("cost_per_conv", "4 · Cost: is any action costing more?", ["spend", "cpm", "cpc"])]
+ALL_CAMPAIGNS = "__all__"
+
+
+def render_funnel_cards(results, table: pd.DataFrame, entity_id: str, marks: Optional[pd.DataFrame] = None,
+                        hover: Optional[Tuple[List[str], List[str]]] = None):
+    """The four funnel questions for one entity: state badge, compact XmR chart, narration, secondary metrics."""
+    for col, (key, title, secondary) in zip(st.columns(4), CARDS):
+        with col:
+            st.markdown(f"**{title}**")
+            r = _ent_row(table, key, entity_id)
+            if r is None or (entity_id, key) not in results:
+                st.caption("Not enough data to judge.")
+                continue
+            st.markdown(_md(f"{badge(r.state, r.direction)} · latest {r.latest_fmt}, expected {r.cl_fmt}"))
+            _plot(xmr_figure(results[(entity_id, key)], METRIC_BY_KEY[key], "", show_mr=False, height=170, compact=True,
+                             marks=marks, hover_context=hover))
+            st.caption(_md(r.narration))
+            for sk in secondary:
+                rs = _ent_row(table, sk, entity_id)
+                if rs is not None:
+                    st.markdown(_md(f"{METRIC_BY_KEY[sk].label}: {rs.latest_fmt} · {badge(rs.state, rs.direction)}"))
+
+
+def render_stage_bars(frame: pd.DataFrame, win: Windows, keys: Sequence[str] = ("conversions", "cost_per_conv"), height: int = 200):
+    """Stage contribution bars for one entity, one chart per target metric, side by side."""
+    base_mask, rev_mask, scale = window_masks(win)
+    s0, s1 = window_sums(frame, base_mask), window_sums(frame, rev_mask)
+    for col, key in zip(st.columns(len(keys)), keys):
+        with col:
+            m = METRIC_BY_KEY[key]
+            dec = stage_decomposition(s0, s1, key, scale)
+            if dec is None:
+                t0, t1 = metric_from_sums(s0, m, scale), metric_from_sums(s1, m)
+                st.caption(_md(f"{m.label}: gap {signed(m, t1 - t0)} without a stage split (a stage is zero or missing in one of the windows)."))
+            else:
+                _plot(contribution_chart(dec, m, f"Why {m.label} moved: {signed(m, dec.gap)} vs expected", height=height))
+                lead = max(dec.parts, key=lambda p: abs(p.contribution))
+                st.caption(_md(f"Largest term: **{lead.label}** ({signed(m, lead.contribution)}), "
+                               f"{METRIC_BY_KEY[lead.key].format(lead.base)} expected → {METRIC_BY_KEY[lead.key].format(lead.review)} actual."))
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Loading campaign changes…")
+def load_changes(source: str, weekly: pd.DataFrame) -> pd.DataFrame:
+    """Reported budget, status and strategy changes: from the daily tables in Snowflake, else derived at the weekly grain."""
+    if source != "demo":
+        session = get_session()
+        if session is not None:
+            try:
+                df = session.sql(changes_sql()).to_pandas()
+                return events_from_changes(df)
+            except Exception as e:                     # the weekly fallback still gives budget edits dated to their week
+                st.warning(f"Daily change query failed ({e}); deriving changes from the weekly data instead.")
+    return events_from_weekly(weekly)
+
+
+@st.cache_data(show_spinner=False)
+def compute_events(level: str, settings_key: str, scope_hash: int, _events: pd.DataFrame, _scope: pd.DataFrame,
+                   _frames: Dict[str, pd.DataFrame], _win: Windows) -> Dict[str, EntityEvents]:
+    """Per-entity event roll-ups for one level (location or tactic)."""
+    id_col = {"location": "location_id", "tactic": "variant_class"}[level]
+    groups = _scope.groupby(id_col)["campaign_id"].unique()
+    return {ent: entity_events(_events, groups.get(ent, []), fr, _win) for ent, fr in _frames.items()}
+
+
+def _changes_table(ee: EntityEvents, since: pd.Timestamp) -> pd.DataFrame:
+    """The change log for one entity from ``since`` on, newest first."""
+    ev = ee.events[ee.events["week_start"] >= since].sort_values(["week_start", "kind"], ascending=[False, True])
+    if ev.empty:
+        return pd.DataFrame(columns=["week", "campaign", "change", "counts"])
+    return pd.DataFrame({"week": [w.date() for w in ev["week_start"]], "campaign": [short_campaign_name(n) for n in ev["campaign_name"]],
+                         "change": [f"{EVENT_LABEL[k]}: {t}" for k, t in zip(ev["kind"], ev["text"])],
+                         "counts": np.where(ev["meaningful"], "✓", "below the entity's usual movement")})
 
 
 def main():
@@ -1243,26 +1555,6 @@ def main():
         st.title("Paid search XmR")
         st.caption(f"Data to **{status['max_date']}** · source: {status['source']} · feed from {status['feed_start']} · "
                    f"campaign type: {CAMPAIGN_TYPE}")
-        st.subheader("Scope")
-        programs_all = sorted(mapped["program"].dropna().unique().tolist())
-        programs = st.multiselect("Programs", programs_all, default=[], format_func=lambda p: PROGRAM_LABEL.get(p, p),
-                                  help="Empty = all programs.")
-        level = st.radio("Level", list(LEVELS), format_func=LEVELS.get, index=2)
-        loc_options = (mapped.groupby(["location_id", "location_name"])["cost"].sum().sort_values(ascending=False).reset_index())
-        loc_filter = st.multiselect("Locations (filter, any level)", loc_options["location_id"].tolist(), default=[],
-                                    format_func=dict(zip(loc_options["location_id"], loc_options["location_name"])).get,
-                                    help="Empty = all. With locations selected, every tab shows only entities inside them; "
-                                         "at Campaign level that is the campaigns of those locations.")
-        camp_pool = mapped[mapped["location_id"].isin(loc_filter)] if loc_filter else mapped
-        camp_options = camp_pool.groupby(["campaign_id", "campaign_name"])["cost"].sum().sort_values(ascending=False).reset_index()
-        camp_filter = st.multiselect("Campaigns (filter)", camp_options["campaign_id"].tolist(), default=[],
-                                     format_func=dict(zip(camp_options["campaign_id"], camp_options["campaign_name"])).get)
-        min_spend = st.number_input("Hide entities below this average weekly spend ($)", 0, 100000, 0, step=100,
-                                    help="Averaged over the review window. Small entities produce noisy rates.")
-        max_entities = 0
-        if level == "campaign":
-            max_entities = int(st.number_input("Campaigns to analyse (largest by spend)", 20, 1000, 150, step=10))
-
         st.subheader("Review window and limits")
         judge_weeks = st.slider("Review window (complete weeks)", 4, 26, 8)
         baseline_weeks = st.slider("Baseline length (weeks before the window)", 12, 78, 26,
@@ -1274,49 +1566,43 @@ def main():
         baseline_end = None
         if pin:
             baseline_end = st.date_input("Baseline ends on", value=status["max_date"] - timedelta(weeks=judge_weeks + 1))
-        sensitive = st.toggle("Sensitive rules (add Rules 3 and 4)", value=False,
-                              help="Default is Wheeler's Rule 1 plus the 8-point run rule. Zone rules find smaller shifts at the cost of more false alarms.")
-        trend_on = st.toggle("Trend-adjust volume metrics (enterprise / program)", value=False,
-                             help="Log-linear baseline (Wheeler's half-average method). Off by default: fragile when growth is uneven.")
         lag_days = st.number_input("Conversion maturity lag (days)", 0, 21, 7,
                                    help="Conversion weeks ending within this many days of the latest load are drawn hollow and called provisional.")
-        maturity_weeks = st.number_input("Same-store maturity (weeks since first campaign)", 26, 104, 52)
         with st.expander("Known-cause windows (excluded from limits)", expanded=False):
             st.caption("Pre-filled from the data profile; confirm, edit or delete. Nothing is auto-detected at run time.")
             ex_df = pd.DataFrame([dict(start=e.start, end=e.end, label=e.label) for e in DEFAULT_EXCLUSIONS])
-            ex_df = st.data_editor(ex_df, num_rows="dynamic", use_container_width=True, hide_index=True,
+            ex_df = st.data_editor(ex_df, num_rows="dynamic", hide_index=True, **_wide(),
                                    column_config={"start": st.column_config.DateColumn("start"), "end": st.column_config.DateColumn("end")})
             st.caption("Phase starts (a baseline never reaches back across one):")
             ph_df = pd.DataFrame([dict(start=p[0], label=p[1]) for p in DEFAULT_PHASE_STARTS])
-            ph_df = st.data_editor(ph_df, num_rows="dynamic", use_container_width=True, hide_index=True,
+            ph_df = st.data_editor(ph_df, num_rows="dynamic", hide_index=True, **_wide(),
                                    column_config={"start": st.column_config.DateColumn("start")})
+        with st.expander("Advanced", expanded=False):
+            sensitive = st.toggle("Sensitive rules (add Rules 3 and 4)", value=False,
+                                  help="Default is Wheeler's Rule 1 plus the 8-point run rule. Zone rules find smaller shifts at the cost of more false alarms.")
+            maturity_weeks = st.number_input("Same-store maturity (weeks since first campaign)", 26, 104, 52,
+                                             help="Locations younger than this are labelled ramping: their contributions count, their charts are not judged.")
 
     exclusions = [Exclusion(pd.Timestamp(r.start).date(), pd.Timestamp(r.end).date(), str(r.label))
                   for r in ex_df.dropna(subset=["start", "end"]).itertuples()]
     phases = [(pd.Timestamp(r.start).date(), str(r.label)) for r in ph_df.dropna(subset=["start"]).itertuples()]
-    settings = Settings(programs=programs, rules=("r1", "r2", "r3", "r4") if sensitive else ("r1", "r2"),
-                        judge_weeks=judge_weeks, baseline_weeks=baseline_weeks, baseline_end=baseline_end,
-                        trend_mode="on" if trend_on else "off", conversion_lag_days=int(lag_days),
-                        maturity_weeks=int(maturity_weeks), exclusions=exclusions, phase_starts=phases,
-                        min_weekly_spend=float(min_spend))
+    settings = Settings(rules=("r1", "r2", "r3", "r4") if sensitive else ("r1", "r2"), judge_weeks=judge_weeks,
+                        baseline_weeks=baseline_weeks, baseline_end=baseline_end, conversion_lag_days=int(lag_days),
+                        maturity_weeks=int(maturity_weeks), exclusions=exclusions, phase_starts=phases)
 
     # ---------------------------------------------------------------- compute
-    scope = mapped[mapped["program"].isin(settings.programs)] if settings.programs else mapped
-    if loc_filter:
-        scope = scope[scope["location_id"].isin(loc_filter)]
-    if camp_filter:
-        scope = scope[scope["campaign_id"].isin(camp_filter)]
-    filters_active = bool(loc_filter or camp_filter)
-    if scope.empty:
-        st.error("No campaigns match the scope filters.")
-        st.stop()
+    scope = mapped                                   # every search campaign; the Drill-down narrows, nothing is filtered out
     weeks = complete_weeks(scope, status["max_date"])
     if len(weeks) < settings.judge_weeks + settings.min_baseline_points:
         st.error("Not enough complete weeks for a review window plus a baseline.")
         st.stop()
     win = build_windows(weeks, settings, provisional_weeks(weeks, status["max_date"], settings.conversion_lag_days))
     scope_hash = int(pd.util.hash_pandas_object(scope[["campaign_id", "week_start", "cost"]]).sum())
-    entities, frames, results, table = compute(level, settings.cache_key(), scope_hash, max_entities, scope, settings, win)
+    ent_entities, ent_frames, ent_results, ent_table, ent_names = compute("enterprise", settings.cache_key(), scope_hash, scope, settings, win)
+    loc_entities, loc_frames, loc_results, loc_table, loc_names = compute("location", settings.cache_key(), scope_hash, scope, settings, win)
+    tac_entities, tac_frames, tac_results, tac_table, tac_names = compute("tactic", settings.cache_key(), scope_hash, scope, settings, win)
+    events = derive_events(scope, load_changes(source if status["source"] != "demo" else "demo", weekly))
+    loc_events = compute_events("location", settings.cache_key(), scope_hash, events, scope, loc_frames, win)
 
     # ---------------------------------------------------------------- header
     latest_week = weeks[-1]
@@ -1324,134 +1610,226 @@ def main():
     st.caption(f"Latest complete week: **{latest_week.date()} to {(latest_week + pd.Timedelta(days=6)).date()}** · "
                f"review window: last {settings.judge_weeks} weeks · limits from **{win.baseline_start.date()} to {win.baseline_end.date()}**"
                + (f" · {win.phase_note}" if win.phase_note else "")
-               + f" · rules: {'1+2+3+4' if sensitive else '1+2'} · {len(entities)} {LEVELS[level].split(' ')[0].lower()} entities · "
-               f"mapping: {cmap['map_source'].iloc[0]}")
+               + f" · rules: {'1+2+3+4' if sensitive else '1+2'} · {len(loc_entities)} locations and {len(tac_entities)} tactics with spend "
+               f"in the window · mapping: {cmap['map_source'].iloc[0]}")
     if (win.excluded & win.baseline).any():
         st.info(f"{int((win.excluded & win.baseline).sum())} baseline weeks fall inside known-cause windows and are excluded from the limits.")
 
-    tab_prio, tab_over, tab_in, tab_out, tab_drill, tab_about = st.tabs(["Priorities", "Overview", "Inputs", "Outputs", "Drill-down", "Method & data"])
+    tab_over, tab_explain, tab_drill, tab_about = st.tabs(["Overview", "Explain", "Drill-down", "Method & data"])
 
     def subtitle(res, m):
         return "; ".join(res.notes) + (f" · min denominator {m.min_den:g}" if m.min_den else "")
 
-    def render_charts(role: str, with_context: bool, max_charts: int, only_signals: bool):
-        sub = table[table["role"] == role]
-        if only_signals:
-            sub = sub[sub["state"].isin(["shift", "one_off", "ended", "watch"])]
-        if sub.empty:
-            st.success("Nothing to show: no signals in the review window." if only_signals else "No charts.")
-            return
-        for shown, r in enumerate(sub.itertuples()):
-            if shown >= max_charts:
-                st.caption(f"{len(sub) - shown} more not shown; raise the chart limit or narrow the scope.")
-                break
-            res, m = results[(r.entity_id, r.metric_key)], METRIC_BY_KEY[r.metric_key]
-            ctx = context_text(input_context(results, r.entity_id, frames.get(r.entity_id), win.weeks, METRICS), win.weeks) if with_context else None
-            st.markdown(_md(f"**{r.entity} · {m.label}** — {STATE_LABEL[r.state]}: {r.narration}"))
-            _plot(xmr_figure(res, m, f"{m.label} · {r.entity}", hover_context=ctx, subtitle=subtitle(res, m)))
-
-    with tab_prio:
-        st.markdown("One line per entity with a signal in the review window, **ranked by conversions versus expected** over the window "
-                    "(what the charts' central lines predicted minus what happened). The headline is a playbook pattern matched from the "
-                    "chart states; treat it as a hypothesis to check in the drill-down, not a verdict.")
-        network = network_moves(table)
-        if len(network) and level != "campaign" or (len(network) and level == "campaign"):
-            st.markdown("**Network-wide this window** — moved the same way at half or more of the entities; one decision, not one per entity:")
-            st.markdown(_md("  ·  ".join(f"**{r.metric} {'▲' if r.direction == 'up' else '▼'}** ({r.n_moved} of {r.n_entities})" for r in network.itertuples())))
-        prio = priorities(table, frames, latest_week, network)
-        if prio.empty:
-            st.success("No entity has a signal in the review window.")
-        else:
-            show = prio[~prio["ramping"]].copy()
-            show["conversions vs expected"] = show["conversions_vs_expected"].round(0)
-            show["spend vs expected ($)"] = show["spend_vs_expected"].round(0)
-            show["new this week"] = show["new_this_week"].map({True: "✓", False: ""})
-            st.dataframe(show[["entity", "scope", "headline", "action", "conversions vs expected", "spend vs expected ($)", "new this week",
-                               "local_moves", "network_moves"]]
-                         .rename(columns={"local_moves": "local moves", "network_moves": "network moves (n)"}),
-                         use_container_width=True, hide_index=True, height=min(600, 40 + 36 * len(show)))
-            n_ramp = int(prio["ramping"].sum())
-            if n_ramp:
-                st.caption(f"{n_ramp} ramping entities (younger than the maturity threshold) are listed last on the Overview and not ranked here.")
-            st.markdown("**Top five, with the charts that matter for each**")
-            for r in show.head(5).itertuples():
-                with st.expander(f"{r.entity} — {r.headline} ({r.conversions_vs_expected:+,.0f} conversions vs expected)", expanded=False):
-                    st.markdown(_md(f"**Suggested action:** {r.action}  \n**Local moves:** {r.local_moves or 'none'}  \n"
-                                    f"**Network-wide moves at this entity:** {r.network_moves}"))
-                    ctx = context_text(input_context(results, r.entity_id, frames.get(r.entity_id), win.weeks, METRICS), win.weeks)
-                    keys = ["conversions", "cost_per_conv", "spend", "budget_lost_is", "pacing", "eligible_impressions"]
-                    cols = st.columns(2)
-                    for i, k in enumerate([k for k in keys if (r.entity_id, k) in results]):
-                        m = METRIC_BY_KEY[k]
-                        with cols[i % 2]:
-                            _plot(xmr_figure(results[(r.entity_id, k)], m, m.label, hover_context=ctx if m.role == "output" else None,
-                                             show_mr=False, height=220))
-
     with tab_over:
-        c1, c2, c3, c4 = st.columns(4)
-        sig = table[table["state"].isin(["shift", "one_off", "ended"])] if len(table) else table
-        c1.metric("Charts", len(table))
-        c2.metric("Sustained shifts", int((table["state"] == "shift").sum()) if len(table) else 0)
-        c3.metric("One-offs / ended runs", int(table["state"].isin(["one_off", "ended"]).sum()) if len(table) else 0)
-        c4.metric("Signals: inputs / outputs", f"{int((sig['role'] == 'input').sum())} / {int((sig['role'] == 'output').sum())}" if len(sig) else "0 / 0")
-        st.markdown("**State grid** — one cell per entity and metric, judged over the review window. Hover for the sentence. "
-                    "Inputs are the left block, outputs the right.")
-        if len(table):
-            grid = state_grid(table, INPUT_METRICS + OUTPUT_METRICS)
-            narr = {(r.entity, r.metric): r.narration for r in table.itertuples()}
-            if len(grid.index) > 60:
-                st.caption(f"Showing the 60 largest of {len(grid.index)} entities by spend; use Drill-down for the rest.")
-                top = entities.sort_values("spend_total", ascending=False)["entity_name"].head(60)
-                grid = grid.loc[[e for e in top if e in grid.index]]
-            _plot(state_heatmap(grid, narr, "State per entity and metric over the review window"))
-            st.markdown("**Executive summary** — every sustained shift, one-off and ended run, in plain words:")
-            for r in sig.head(40).itertuples():
-                st.markdown(_md(f"- {'🟥' if r.state == 'shift' else '🟧'} **{r.entity} · {r.metric}** — {r.narration}"))
-        paused = paused_campaigns(scope, latest_week)
-        st.markdown(f"**Campaigns with no spend in the latest complete week** ({len(paused)}) — context, not signals: "
-                    "a pause explains a drop and is listed in the hover text of the affected entity.")
-        if len(paused):
-            st.dataframe(paused, use_container_width=True, hide_index=True)
+        ent_frame = ent_frames.get("all")
+        if ent_frame is None:
+            st.error("No enterprise series in scope.")
+        else:
+            st.markdown("**The funnel this window.** Four questions in order, each judged by its XmR chart over the review window. "
+                        "The badge is the chart state; the sentence is what the chart says in plain words.")
+            render_funnel_cards(ent_results, ent_table, "all")
+            st.markdown("**Why it moved.** The gap is actual over the review window minus expected (the baseline scaled to the same "
+                        "number of weeks). Each bar is one stage's share of that gap; the bars sum to the gap exactly.")
+            render_stage_bars(ent_frame, win)
+            st.markdown("**Who moved it.** Conversions versus expected, split exactly across entities. Positive means the entity delivered "
+                        "more than its baseline predicted. The badge is that entity's own conversions chart state.")
+            m = METRIC_BY_KEY["conversions"]
+            for col, (label, fr, tb, nm) in zip(st.columns(2), (("location", loc_frames, loc_table, loc_names), ("tactic", tac_frames, tac_table, tac_names))):
+                with col:
+                    t, total = entity_contributions(fr, nm, m, win)
+                    if t.empty:
+                        st.caption(f"No {label}s in scope.")
+                        continue
+                    t = _with_states(t, tb, "conversions")
+                    st.markdown(f"By {label} · {breadth(tb, 'conversions')}")
+                    top = pd.concat([t[t["contribution"] > 0].head(5), t[t["contribution"] < 0].head(5)])
+                    show = pd.DataFrame({label: top["entity"], "vs expected": [signed(m, v) for v in top["contribution"]],
+                                         "expected": [m.format(v) for v in top["base"]], "actual": [m.format(v) for v in top["review"]],
+                                         "chart state": top["state_text"]})
+                    _df(show, hide_index=True)
+            st.markdown("**What changed this week.** Budget changes larger than the location's usual week-to-week movement, plus every pause, "
+                        "re-enable, bid-strategy switch, launch and no-spend week in the latest complete week. Open the location in the "
+                        "Drill-down to read them against its charts.")
+            changed = []
+            for loc_id, ee in loc_events.items():
+                if latest_week in ee.weekly.index and ee.weekly.loc[latest_week, "text"]:
+                    changed.append(dict(location=loc_names.get(loc_id, loc_id), changes=ee.weekly.loc[latest_week, "text"],
+                                        _size=abs(float(ee.weekly.loc[latest_week, "delta"])) if np.isfinite(ee.weekly.loc[latest_week, "delta"]) else 0.0))
+            n_edits_all = int(sum(ee.weekly.loc[latest_week, "n_edits"] for ee in loc_events.values() if latest_week in ee.weekly.index))
+            if changed:
+                st.caption(f"{len(changed)} locations with changes · {n_edits_all} budget edits reported across all locations, "
+                           f"{sum(1 for ee in loc_events.values() if latest_week in ee.weekly.index and ee.weekly.loc[latest_week, 'meaningful'])} "
+                           f"of them meaningful at the location level.")
+                _df(pd.DataFrame(changed).sort_values("_size", ascending=False).drop(columns="_size"), hide_index=True)
+            else:
+                st.caption(f"No meaningful changes in the latest complete week ({n_edits_all} budget edits reported, none above a location's usual movement).")
 
-    with tab_in:
-        st.markdown("Inputs are the levers you set: spend, budget capacity, pacing (spend ÷ budget) and the allocation of spend across "
-                    "Alpha / Beta-Broad / Beta-Exact. Ranked by state, then size of change.")
-        only_sig = st.toggle("Only entities and metrics with a signal", value=not filters_active, key="in_only")
-        max_c = st.number_input("Max charts", 1, 60, 12, key="in_max")
-        st.dataframe(_metric_table(table, "input"), use_container_width=True, hide_index=True)
-        render_charts("input", with_context=False, max_charts=int(max_c), only_signals=only_sig)
-
-    with tab_out:
-        st.markdown("Outputs are everything the levers produce: demand captured, impression share and where it was lost, clicks, CTR, CPC, "
-                    "Google conversions, conversion rate and cost per conversion. **Hover over a point** to see which levers (and demand) "
-                    "moved for the same entity that week or the week before, and whether any of its campaigns had no spend.")
-        only_sig_o = st.toggle("Only entities and metrics with a signal", value=not filters_active, key="out_only")
-        max_o = st.number_input("Max charts", 1, 60, 12, key="out_max")
-        st.dataframe(_metric_table(table, "output"), use_container_width=True, hide_index=True)
-        render_charts("output", with_context=True, max_charts=int(max_o), only_signals=only_sig_o)
+    with tab_explain:
+        st.markdown("Pick a metric and a split. The table divides the enterprise gap in that metric across entities, exactly: for a volume "
+                    "the contributions add up to the gap; for a rate each entity's share splits into **within** (its own rate moved) and "
+                    "**mix** (the denominator shifted toward entities with a different rate). Ranked by size; a large share with a "
+                    "chart signal is the thing to open.")
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            ex_key = st.selectbox("Metric", FUNNEL_KEYS, index=FUNNEL_KEYS.index("conversions"), format_func=lambda k: METRIC_BY_KEY[k].label)
+        with c2:
+            ex_split = st.radio("Split by", ["Locations", "Tactics"], horizontal=True)
+        m = METRIC_BY_KEY[ex_key]
+        fr, tb, nm = (loc_frames, loc_table, loc_names) if ex_split == "Locations" else (tac_frames, tac_table, tac_names)
+        ent_frame = ent_frames.get("all")
+        if ent_frame is None:
+            st.error("No enterprise series in scope.")
+        else:
+            base_mask, rev_mask, scale = window_masks(win)
+            s0, s1 = window_sums(ent_frame, base_mask), window_sums(ent_frame, rev_mask)
+            r = _ent_row(ent_table, ex_key)
+            left, right = st.columns([1, 1])
+            with left:
+                st.markdown(f"**{m.label} · enterprise**")
+                if ("all", ex_key) in ent_results:
+                    _plot(xmr_figure(ent_results[("all", ex_key)], m, "", show_mr=False, height=200, compact=True))
+                if r is not None:
+                    st.caption(_md(f"{badge(r.state, r.direction)} · {r.narration}"))
+            with right:
+                dec = stage_decomposition(s0, s1, ex_key, scale)
+                if dec is not None:
+                    _plot(contribution_chart(dec, m, f"Why {m.label} moved: {signed(m, dec.gap)} vs expected", height=230))
+                else:
+                    t0, t1 = metric_from_sums(s0, m, scale), metric_from_sums(s1, m)
+                    st.markdown(_md(f"**Gap:** {signed(m, t1 - t0)} (expected {m.format(t0)}, actual {m.format(t1)}). "
+                                    + ("This metric is a base factor with no stage split." if ex_key not in TREES and ex_key not in ADDITIVE_TREES
+                                       else "A stage is zero or missing in one window, so no stage split.")))
+            t, total = entity_contributions(fr, nm, m, win)
+            if t.empty:
+                st.caption("Nothing in scope.")
+            else:
+                t = _with_states(t, tb, ex_key)
+                st.markdown(_md(f"**By {ex_split.lower()}** · enterprise {m.label}: expected {m.format(total['base'])}, actual "
+                                f"{m.format(total['review'])}, gap {signed(m, total['gap'])} · {breadth(tb, ex_key)}"))
+                stage_cols: Dict[str, List[str]] = {}
+                if ex_key in TREES or ex_key in ADDITIVE_TREES:
+                    for ent_id in t["entity_id"]:
+                        g = fr.get(ent_id)
+                        d = stage_decomposition(window_sums(g, base_mask), window_sums(g, rev_mask), ex_key, scale) if g is not None else None
+                        parts = {p.label: signed(m, p.contribution) for p in d.parts} if d else {}
+                        for lbl in [METRIC_BY_KEY[k].label for k, _ in (TREES.get(ex_key) or ADDITIVE_TREES.get(ex_key))]:
+                            stage_cols.setdefault(f"↳ {lbl}", []).append(parts.get(lbl, "–"))
+                show = pd.DataFrame({ex_split[:-1]: t["entity"], "vs expected": [signed(m, v) for v in t["contribution"]]})
+                if total["kind"] == "rate":
+                    show["within"] = [signed(m, v) for v in t["within"]]
+                    show["mix"] = [signed(m, v) for v in t["mix"]]
+                    show["weight (expected → actual)"] = [f"{a:.0%} → {b:.0%}" for a, b in zip(t["weight_base"], t["weight_review"])]
+                show["expected"] = [m.format(v) for v in t["base"]]
+                show["actual"] = [m.format(v) for v in t["review"]]
+                for k, v in stage_cols.items():
+                    show[k] = v
+                show["chart state"] = t["state_text"]
+                show["since"] = t["since"].map(lambda d: "" if d is None or d != d else str(d))
+                _df(show, hide_index=True, height=min(700, 40 + 36 * len(show)))
+                st.caption("Stage columns (↳) split each entity's own gap by stage, in the same units; they explain the row, not the enterprise. "
+                           "Ramping entities are younger than the maturity threshold: their contribution is arithmetic, their chart is not judged.")
+                c1, c2 = st.columns([3, 1])
+                with c1:
+                    pick = st.selectbox("Open in Drill-down", list(t["entity_id"]), format_func=lambda i: nm.get(i, i), key="explain_pick")
+                with c2:
+                    st.markdown("&nbsp;")
+                    if st.button("Open", key="explain_open"):
+                        st.session_state["drill_path"] = ex_split
+                        st.session_state["drill_entity"] = pick
+                        st.session_state["drill_campaign"] = ALL_CAMPAIGNS
+                        st.success(f"{nm.get(pick, pick)} is selected in the Drill-down tab.")
 
     with tab_drill:
-        ent_names = entities["entity_name"].tolist()
-        chosen = st.selectbox("Entity", ent_names, index=0 if ent_names else None)
-        if chosen:
-            ent_id = entities.loc[entities["entity_name"] == chosen, "entity_id"].iloc[0]
-            sub = table[table["entity_id"] == ent_id]
-            ctx = context_text(input_context(results, ent_id, frames.get(ent_id), win.weeks, METRICS), win.weeks)
-            left, right = st.columns(2)
-            with left:
-                st.markdown("#### Inputs")
-                for r in sub[sub["role"] == "input"].itertuples():
-                    res, m = results[(r.entity_id, r.metric_key)], METRIC_BY_KEY[r.metric_key]
-                    _plot(xmr_figure(res, m, f"{m.label} — {STATE_LABEL[r.state]}", show_mr=False, height=300, subtitle=subtitle(res, m)))
-            with right:
-                st.markdown("#### Outputs (hover for input context)")
-                for r in sub[sub["role"] == "output"].itertuples():
-                    res, m = results[(r.entity_id, r.metric_key)], METRIC_BY_KEY[r.metric_key]
-                    _plot(xmr_figure(res, m, f"{m.label} — {STATE_LABEL[r.state]}", hover_context=ctx, show_mr=False, height=300,
-                                     subtitle=subtitle(res, m)))
-            st.markdown("#### Narration")
-            for r in sub.itertuples():
-                st.markdown(_md(f"- **{r.metric}** — {r.narration}"))
+        st.markdown("One path at a time. **Locations**: enterprise → location → campaign, a shared campaign counting half for each side. "
+                    "**Tactics**: enterprise → Alpha / Beta-Broad / Beta-Exact → campaign, a shared campaign counting whole. "
+                    "▲ under a chart marks a week with changes; hover a point to read them. Budget edits count when the entity's budget "
+                    "capacity moved more than its usual week-to-week movement; pauses, re-enables, strategy switches and launches always count.")
+        c1, c2, c3 = st.columns([1, 2, 2])
+        with c1:
+            path = st.radio("Path", ["Locations", "Tactics"], horizontal=True, key="drill_path")
+        if path == "Locations":
+            d_entities, d_frames, d_results, d_table, d_names, id_col = loc_entities, loc_frames, loc_results, loc_table, loc_names, "location_id"
+        else:
+            d_entities, d_frames, d_results, d_table, d_names, id_col = tac_entities, tac_frames, tac_results, tac_table, tac_names, "variant_class"
+        options = list(d_entities["entity_id"]) + sorted(set(d_names) - set(d_entities["entity_id"]), key=lambda i: d_names[i])
+        if not options:
+            st.warning("Nothing in scope.")
+        else:
+            if st.session_state.get("drill_entity") not in options:
+                st.session_state["drill_entity"] = options[0]
+            with c2:
+                ent_id = st.selectbox("Entity", options, format_func=lambda i: d_names.get(i, i), key="drill_entity")
+            sub_scope = scope[scope[id_col] == ent_id]
+            camp_opts = sub_scope.groupby(["campaign_id", "campaign_name"])["cost"].sum().sort_values(ascending=False).reset_index()
+            camp_ids = [ALL_CAMPAIGNS] + camp_opts["campaign_id"].tolist()
+            camp_name = dict(zip(camp_opts["campaign_id"], camp_opts["campaign_name"]))
+            camp_name[ALL_CAMPAIGNS] = f"All {len(camp_opts)} campaigns"
+            if st.session_state.get("drill_campaign") not in camp_ids:
+                st.session_state["drill_campaign"] = ALL_CAMPAIGNS
+            with c3:
+                cid = st.selectbox("Campaign", camp_ids, format_func=lambda i: camp_name.get(i, i), key="drill_campaign")
+            sub_hash = int(pd.util.hash_pandas_object(sub_scope[["campaign_id", "week_start", "cost"]]).sum())
+            c_entities, c_frames, c_results, c_table, c_names = compute("campaign", settings.cache_key(), sub_hash, sub_scope, settings, win)
+            if cid == ALL_CAMPAIGNS:
+                node_id, node_name, node_results, node_table, node_frame = ent_id, d_names.get(ent_id, ent_id), d_results, d_table, d_frames.get(ent_id)
+                node_cids = sub_scope["campaign_id"].unique()
+            else:
+                node_id, node_name, node_results, node_table, node_frame = cid, camp_name[cid], c_results, c_table, c_frames.get(cid)
+                node_cids = [cid]
+            ee = entity_events(events, node_cids, node_frame, win)
+            marks, hover = event_marks(ee), event_context(ee, win.weeks)
+            st.markdown(f"### {node_name}")
+            if node_frame is None:
+                st.warning("No data for this entity in scope.")
+            else:
+                render_funnel_cards(node_results, node_table, node_id, marks=marks, hover=hover)
+                st.markdown("**Why it moved**")
+                render_stage_bars(node_frame, win)
+                if cid == ALL_CAMPAIGNS and len(camp_opts) > 1:
+                    ch_frames, ch_names = children_frames(sub_scope, win.weeks)
+                    cm1, cm2 = st.columns([1, 3])
+                    with cm1:
+                        mkey = st.selectbox("Who moved it within this entity, by campaign", FUNNEL_KEYS, index=FUNNEL_KEYS.index("conversions"),
+                                            format_func=lambda k: METRIC_BY_KEY[k].label, key="drill_metric")
+                    cm_ = METRIC_BY_KEY[mkey]
+                    t, total = entity_contributions(ch_frames, ch_names, cm_, win)
+                    t = _with_states(t, c_table, mkey)
+                    with cm2:
+                        st.markdown(_md(f"{node_name} {cm_.label}: expected {cm_.format(total['base'])}, actual {cm_.format(total['review'])}, "
+                                        f"gap {signed(cm_, total['gap'])}. Contributions sum to the gap exactly; the chart state is the campaign's own."))
+                    show = pd.DataFrame({"campaign": t["entity"], "vs expected": [signed(cm_, v) for v in t["contribution"]]})
+                    if total["kind"] == "rate":
+                        show["within"] = [signed(cm_, v) for v in t["within"]]
+                        show["mix"] = [signed(cm_, v) for v in t["mix"]]
+                    show["expected"] = [cm_.format(v) for v in t["base"]]
+                    show["actual"] = [cm_.format(v) for v in t["review"]]
+                    show["chart state"] = t["state_text"]
+                    _df(show, hide_index=True)
+                st.markdown(f"**What changed** · budget threshold for this entity: a week-to-week change above "
+                            f"${ee.url:,.0f}/wk (its usual movement over the baseline) counts; smaller edits are listed but not marked.")
+                log = _changes_table(ee, win.baseline_start)
+                if log.empty:
+                    st.caption("No reported changes since the start of the baseline.")
+                else:
+                    _df(log, hide_index=True, height=min(360, 40 + 36 * len(log)))
+                st.markdown("**Charts** · hover a point for that week's changes and the week before; ▲ marks a week with changes.")
+                cols = st.columns(2)
+                shown = 0
+                for key in FUNNEL_KEYS:
+                    if (node_id, key) not in node_results:
+                        continue
+                    r = _ent_row(node_table, key, node_id)
+                    m = METRIC_BY_KEY[key]
+                    with cols[shown % 2]:
+                        st.markdown(_md(f"**{m.label}** · {badge(r.state, r.direction) if r is not None else ''}"))
+                        _plot(xmr_figure(node_results[(node_id, key)], m, "", hover_context=hover, marks=marks,
+                                         show_mr=False, height=240))
+                        if r is not None:
+                            st.caption(_md(f"{r.narration} · {subtitle(node_results[(node_id, key)], m)}"))
+                            near = nearby_events(ee, r.since if r.state in ("shift", "one_off", "ended") else None)
+                            if near:
+                                st.caption(_md("Changes nearby: " + " | ".join(near)))
+                    shown += 1
 
     with tab_about:
         st.markdown("""
@@ -1467,25 +1845,50 @@ def main():
   limits do not apply; *Noise* = routine variation, no explanation owed.
 - **Rates** (CTR, CPC, impression share, conversion rate, cost per conversion) are ratios of weekly sums; weeks whose
   denominator is below the metric's floor are blanked rather than charted.
-- **Inputs vs outputs**: inputs are the levers you set (spend, budget capacity, pacing, allocation across Alpha / Beta-Broad /
-  Beta-Exact); everything else, including demand, is an output. The Priorities tab matches the pattern of states across an
-  entity's charts to a short playbook (budget-capped, demand fell, auction harder, conversion rate down, efficiency down,
-  scale-up working or not, allocation changed) and ranks entities by conversions versus expected in the review window.
-- **Paused campaigns** (no spend after spending in the previous four weeks) are context: listed on the Overview tab and in the
-  hover text of the entity they belong to; a zero week still counts as a Rule 1 signal because it is a real change.
+- **Only outputs are charted**: the four funnel stages (impressions, clicks, conversions, cost per action) and spend. The levers
+  are not charted; they are read as a change log (below). Budget capacity shows up as budget edits, allocation as the Tactics
+  split, pacing as lost impression share to budget read next to those edits.
+- **No-spend weeks** (zero spend after spending in the previous four weeks) go into the change log as a pause; a zero week still
+  counts as a Rule 1 signal on the entity's charts because it is a real change.
+
+#### How the Overview and Explain tabs attribute a move
+- **Expected** is the baseline window (known-cause weeks removed) scaled to the length of the review window; **actual** is the
+  review window; the **gap** is actual minus expected. For a volume the gap is in units; for a rate it is in points.
+- **By stage.** On window totals the funnel is an exact identity: conversions = eligible impressions × impression share × CTR ×
+  conversion rate, and cost per conversion = cost per 1,000 impressions ÷ CTR ÷ conversion rate (the 1,000 cancels). Each stage's
+  contribution is sign × L(actual, expected) × ln(stage actual ÷ stage expected), with L the logarithmic mean, so the contributions
+  sum exactly to the gap. Impression share splits additively into share lost to budget and share lost to rank. The chart's central
+  line is the mean of weekly values while the decomposition uses window totals, so the two agree in direction and nearly in size.
+- **By entity.** Volumes add, so the enterprise gap is exactly the sum of the entity gaps. For a rate, the enterprise rate is the
+  denominator-weighted mean of entity rates; its change splits into *within* (an entity's own rate moved, weighted by its average
+  share of the denominator) and *mix* (the denominator shifted toward entities whose rate differs from the enterprise rate).
+  Within and mix sum exactly to the enterprise change. An entity with no denominator in one window has a within term of zero.
+
+#### The change log (Drill-down and "What changed this week")
+- **Source.** Days on which a campaign's daily budget, status or bidding strategy differs from the previous reported day, from the
+  same two tables (the SQL is below). Two events are derived from spend: a launch (first week with spend) and a no-spend week
+  (zero spend after spend in the previous four weeks, unless a pause was reported that week). Target CPA / ROAS values, keyword,
+  negative and ad edits, and Google's own automated bid moves are not in the feed; they need Google Ads change history.
+- **Meaningful budget change.** The entity's weekly budget capacity gets a moving-range chart over the baseline. A week-to-week
+  change larger than the upper range limit (3.268 × the mean moving range), with a floor of \\$1 or 0.5%, counts; smaller edits are
+  listed but not marked. A flat history has a mean moving range of zero, so every real edit counts; a wobbly history filters the
+  small ones. Pauses, re-enables, strategy switches, launches and no-spend weeks always count.
+- **Reading rule.** For each output signal the drill-down lists the changes in the signal's start week and the two weeks before.
+  That is alignment, not attribution: the stage and entity decompositions say how much, the change log says what was done.
 
 #### Metric registry
 """)
-        st.dataframe(pd.DataFrame([dict(key=m.key, label=m.label, role=m.role, kind=m.kind, numerator=m.numerator,
-                                        denominator=m.denominator or "", min_denominator=m.min_den, matures=m.matures,
-                                        description=m.description) for m in METRICS]), use_container_width=True, hide_index=True)
+        _df(pd.DataFrame([dict(key=m.key, label=m.label, stage=m.stage, kind=m.kind, numerator=m.numerator,
+                               denominator=m.denominator or "", min_denominator=m.min_den, matures=m.matures,
+                               description=m.description) for m in METRICS]), hide_index=True)
         st.markdown("#### Campaign → location mapping (current)")
         st.caption("Derived from campaign names until a governed mapping table is set in LOCATION_MAP_TABLE at the top of this file "
                    "(columns: CAMPAIGN_ID, LOCATION_ID, LOCATION_NAME, ALLOCATION_WEIGHT, EFFECTIVE_FROM, EFFECTIVE_TO). "
                    "Shared campaigns (A/B) are split 50/50 as a placeholder.")
-        st.dataframe(cmap.sort_values(["location_id", "campaign_id"]), use_container_width=True, hide_index=True, height=300)
+        _df(cmap.sort_values(["location_id", "campaign_id"]), hide_index=True, height=300)
         st.markdown("#### SQL")
         st.code(weekly_sql(), language="sql")
+        st.code(changes_sql(), language="sql")
 
 
 def _running_under_streamlit() -> bool:
